@@ -1,0 +1,640 @@
+//@version=6
+strategy("XAUUSD Advanced Trading System V3",
+     overlay=true,
+     initial_capital=10000,
+     currency=currency.USD,
+     default_qty_type=strategy.fixed,
+     default_qty_value=1,
+     pyramiding=0,
+     commission_type=strategy.commission.percent,
+     commission_value=0.02,
+     slippage=20,
+     margin_long=5,
+     margin_short=5,
+     process_orders_on_close=true,
+     calc_on_every_tick=false)
+
+//==================================================
+// 1. INPUTS
+//==================================================
+
+// ---- Safety
+lockGold     = input.bool(true, "Only trade XAUUSD / GOLD", group="Safety")
+lockFiveMin  = input.bool(true, "Only trade the 5-minute chart", group="Safety")
+showDebug    = input.bool(false, "Show debug markers", group="Safety")
+
+// ---- Trend
+fastEMA    = input.int(20, "Fast EMA (chart TF)", minval=1, group="Trend")
+slowEMA    = input.int(50, "Slow EMA (chart TF)", minval=2, group="Trend")
+trendTF    = input.timeframe("15", "Higher Timeframe", group="Trend")
+htfFastLen = input.int(20, "HTF Fast EMA", minval=1, group="Trend")
+htfSlowLen = input.int(50, "HTF Slow EMA", minval=2, group="Trend")
+
+// ---- Momentum / regime
+rsiLength  = input.int(14, "RSI Length", group="Momentum")
+rsiBull    = input.int(55, "Bullish RSI min", group="Momentum")
+rsiBullMax = input.int(75, "Bullish RSI max (avoid exhaustion)", group="Momentum")
+rsiBear    = input.int(45, "Bearish RSI max", group="Momentum")
+rsiBearMin = input.int(25, "Bearish RSI min (avoid exhaustion)", group="Momentum")
+
+useAdx    = input.bool(true, "Enable ADX trend-strength filter", group="Regime")
+adxLength = input.int(14, "ADX Length", group="Regime")
+adxMin    = input.float(18.0, "Minimum ADX", step=1.0, group="Regime")
+
+useVolRegime = input.bool(true, "Enable ATR volatility regime filter", group="Regime")
+atrAvgLen    = input.int(100, "ATR average length", group="Regime")
+minAtrRatio  = input.float(0.7, "Min ATR / avg ATR", step=0.05, group="Regime")
+maxAtrRatio  = input.float(2.5, "Max ATR / avg ATR", step=0.1, group="Regime")
+
+// ---- Structure / entry quality
+swingLength   = input.int(5, "Swing Length", minval=2, group="Structure")
+sweepLookback = input.int(10, "Liquidity Lookback", minval=2, group="Structure")
+setupWindow   = input.int(3, "Setup valid for N bars", minval=1, group="Structure")
+maxExtATR     = input.float(1.5, "Max distance from Fast EMA (ATR)", step=0.1, group="Structure")
+useCandle     = input.bool(true, "Require strong signal candle", group="Structure")
+closePosMin   = input.float(0.6, "Close must be in top/bottom X of range", minval=0.5, maxval=1.0, step=0.05, group="Structure")
+
+// ---- Volume
+useVolume        = input.bool(true, "Enable Volume Confirmation", group="Volume")
+volumeLength     = input.int(20, "Volume Average Length", group="Volume")
+volumeMultiplier = input.float(1.2, "Volume Multiplier", step=0.1, group="Volume")
+
+// ---- Risk
+riskPercent   = input.float(1.0, "Risk Per Trade (%)", minval=0.1, maxval=5, step=0.1, group="Risk")
+atrLength     = input.int(14, "ATR Length", group="Risk")
+atrMultiplier = input.float(1.5, "ATR Stop Multiplier", step=0.1, group="Risk")
+useStructStop = input.bool(true, "Use structure-based stop (beyond swing/sweep)", group="Risk")
+stopBuffer    = input.float(0.25, "Structure stop buffer (ATR)", step=0.05, group="Risk")
+maxStopATR    = input.float(3.0, "Max stop distance (ATR)", step=0.1, group="Risk")
+riskReward    = input.float(2.0, "Final Target (R)", step=0.25, group="Risk")
+maxLeverage   = input.float(10.0, "Max notional leverage", minval=1.0, step=1.0, group="Risk")
+qtyStep       = input.float(0.01, "Quantity Step", minval=0.000001, group="Risk")
+maxQty        = input.float(100.0, "Maximum Quantity", minval=0.001, group="Risk")
+
+// ---- Trade management
+usePartial  = input.bool(true, "Take partial profit", group="Management")
+partialR    = input.float(1.0, "Partial TP at (R)", step=0.25, group="Management")
+partialPct  = input.float(50.0, "Partial TP size (%)", minval=1, maxval=99, step=5, group="Management")
+useBE       = input.bool(true, "Move stop to break-even", group="Management")
+beTriggerR  = input.float(1.0, "Break-even trigger (R)", step=0.25, group="Management")
+beOffsetR   = input.float(0.1, "Break-even offset (R)", step=0.05, group="Management")
+useTrailing = input.bool(true, "ATR trailing stop (after break-even)", group="Management")
+trailMult   = input.float(2.0, "Trailing ATR Multiplier", step=0.1, group="Management")
+
+// ---- Account protection
+maxDailyLossPct = input.float(3.0, "Max daily loss (%)", minval=0.5, step=0.5, group="Protection")
+maxTradesPerDay = input.int(4, "Max trades per day", minval=1, group="Protection")
+cooldownBars    = input.int(6, "Cooldown bars after any exit", minval=0, group="Protection")
+
+// ---- Sessions (new entries stop earlier than forced flat)
+useSession      = input.bool(true, "Enable Trading Session", group="Session")
+entrySession    = input.session("0700-1800:23456", "New-entry session", group="Session")
+holdSession     = input.session("0700-2000:23456", "Hold session (flat after)", group="Session")
+sessionTimezone = input.string("Etc/UTC", "Session Timezone", group="Session")
+
+// ---- Backtest window
+startDate = input.time(timestamp("01 Jan 2024 00:00 +0000"), "Backtest Start", group="Backtest")
+endDate   = input.time(timestamp("31 Dec 2035 23:59 +0000"), "Backtest End", group="Backtest")
+
+//==================================================
+// 2. CHART VALIDATION
+//==================================================
+
+tk     = str.upper(syminfo.ticker)
+isGold = str.contains(tk, "XAUUSD") or str.contains(tk, "GOLD")
+isFive = timeframe.isminutes and timeframe.multiplier == 5
+htfOk  = timeframe.in_seconds(trendTF) > timeframe.in_seconds()
+
+validChart = (not lockGold or isGold) and (not lockFiveMin or isFive) and htfOk
+
+//==================================================
+// 3. CHART-TF INDICATORS
+//==================================================
+
+emaFast  = ta.ema(close, fastEMA)
+emaSlow  = ta.ema(close, slowEMA)
+rsiValue = ta.rsi(close, rsiLength)
+atrValue = ta.atr(atrLength)
+atrAvg   = ta.sma(atrValue, atrAvgLen)
+vwapValue = ta.vwap(hlc3)
+
+[diPlus, diMinus, adxValue] = ta.dmi(adxLength, adxLength)
+
+avgVolume = ta.sma(volume, volumeLength)
+volumeConfirmation = not useVolume or
+     (not na(volume) and not na(avgVolume) and volume > avgVolume * volumeMultiplier)
+
+adxOK = not useAdx or (not na(adxValue) and adxValue >= adxMin)
+
+atrRatio    = not na(atrAvg) and atrAvg > 0 ? atrValue / atrAvg : na
+volRegimeOK = not useVolRegime or (not na(atrRatio) and atrRatio >= minAtrRatio and atrRatio <= maxAtrRatio)
+
+//==================================================
+// 4. HIGHER-TIMEFRAME TREND (non-repainting: [1] + lookahead_on)
+//==================================================
+
+[htfClose, htfFast, htfSlow] = request.security(
+     syminfo.tickerid,
+     trendTF,
+     [close[1], ta.ema(close, htfFastLen)[1], ta.ema(close, htfSlowLen)[1]],
+     gaps=barmerge.gaps_off,
+     lookahead=barmerge.lookahead_on)
+
+htfBullish = htfFast > htfSlow and htfClose > htfFast
+htfBearish = htfFast < htfSlow and htfClose < htfFast
+
+//==================================================
+// 5. TREND AND MOMENTUM
+//==================================================
+
+bullishTrend = htfBullish and emaFast > emaSlow and close > vwapValue
+bearishTrend = htfBearish and emaFast < emaSlow and close < vwapValue
+
+bullishMomentum = rsiValue > rsiBull and rsiValue < rsiBullMax
+bearishMomentum = rsiValue < rsiBear and rsiValue > rsiBearMin
+
+//==================================================
+// 6. MARKET STRUCTURE / BOS
+//==================================================
+
+pivotHigh = ta.pivothigh(high, swingLength, swingLength)
+pivotLow  = ta.pivotlow(low, swingLength, swingLength)
+
+var float lastHigh = na
+var float lastLow  = na
+
+if not na(pivotHigh)
+    lastHigh := pivotHigh
+if not na(pivotLow)
+    lastLow := pivotLow
+
+bullishBOS = not na(lastHigh) and ta.crossover(close, lastHigh)
+bearishBOS = not na(lastLow) and ta.crossunder(close, lastLow)
+
+//==================================================
+// 7. LIQUIDITY SWEEPS
+//==================================================
+
+previousLow  = ta.lowest(low[1], sweepLookback)
+previousHigh = ta.highest(high[1], sweepLookback)
+
+bullishSweep = not na(previousLow) and low < previousLow and close > previousLow
+bearishSweep = not na(previousHigh) and high > previousHigh and close < previousHigh
+
+// A setup stays valid for a few bars so momentum/volume/candle can line up
+bullSetup = ta.barssince(bullishBOS or bullishSweep) < setupWindow
+bearSetup = ta.barssince(bearishBOS or bearishSweep) < setupWindow
+
+//==================================================
+// 8. ENTRY QUALITY FILTERS
+//==================================================
+
+rng = high - low
+closeFromLow  = rng > 0 ? (close - low) / rng : 0.5
+closeFromHigh = rng > 0 ? (high - close) / rng : 0.5
+
+candleBull = not useCandle or (close > open and closeFromLow >= closePosMin)
+candleBear = not useCandle or (close < open and closeFromHigh >= closePosMin)
+
+extLongOK  = atrValue > 0 and (close - emaFast) / atrValue <= maxExtATR
+extShortOK = atrValue > 0 and (emaFast - close) / atrValue <= maxExtATR
+
+//==================================================
+// 9. SESSION, DATE, DAILY RISK STATE
+//==================================================
+
+inEntrySession = not na(time(timeframe.period, entrySession, sessionTimezone))
+inHoldSession  = not na(time(timeframe.period, holdSession, sessionTimezone))
+
+sessionAllowed = not useSession or inEntrySession
+holdEnded      = useSession and not inHoldSession and inHoldSession[1]
+dateAllowed    = time >= startDate and time <= endDate
+
+var float dayStartEquity = na
+var int   tradesToday    = 0
+
+if timeframe.change("D") or na(dayStartEquity)
+    dayStartEquity := strategy.equity
+    tradesToday := 0
+
+dayPnLPct    = dayStartEquity > 0 ? (strategy.equity - dayStartEquity) / dayStartEquity * 100 : 0.0
+dailyLossHit = dayPnLPct <= -maxDailyLossPct
+riskOK       = not dailyLossHit and tradesToday < maxTradesPerDay
+
+var int lastExitBar = na
+if strategy.closedtrades > strategy.closedtrades[1]
+    lastExitBar := bar_index
+cooldownOK = na(lastExitBar) or bar_index - lastExitBar >= cooldownBars
+
+//==================================================
+// 10. RISK-BASED POSITION SIZING
+//==================================================
+
+equityBase = math.max(strategy.equity, 0.0)
+riskCash   = equityBase * riskPercent / 100
+pv         = syminfo.pointvalue
+
+swingLowRef  = ta.lowest(low, sweepLookback)
+swingHighRef = ta.highest(high, sweepLookback)
+
+atrDist     = atrValue * atrMultiplier
+structLong  = close - (swingLowRef - atrValue * stopBuffer)
+structShort = (swingHighRef + atrValue * stopBuffer) - close
+
+longDistance  = useStructStop ? math.min(math.max(structLong, atrValue), atrValue * maxStopATR) : atrDist
+shortDistance = useStructStop ? math.min(math.max(structShort, atrValue), atrValue * maxStopATR) : atrDist
+
+calcQty(float dist, float cash, float eq, float pointVal, float px, float lev, float step, float cap) =>
+    float q = 0.0
+    if pointVal > 0 and dist > 0 and px > 0
+        float byRisk = cash / (dist * pointVal)
+        float byLev  = eq * lev / (px * pointVal)
+        q := math.min(math.min(byRisk, byLev), cap)
+        q := math.floor(q / step) * step
+    q
+
+longQty  = calcQty(longDistance, riskCash, equityBase, pv, close, maxLeverage, qtyStep, maxQty)
+shortQty = calcQty(shortDistance, riskCash, equityBase, pv, close, maxLeverage, qtyStep, maxQty)
+
+//==================================================
+// 11. ENTRY CONDITIONS
+//==================================================
+
+commonOK = validChart and barstate.isconfirmed and dateAllowed and sessionAllowed and
+     riskOK and cooldownOK and volumeConfirmation and volRegimeOK and adxOK
+
+longCondition = commonOK and bullishTrend and bullishMomentum and bullSetup and
+     candleBull and extLongOK and longQty >= qtyStep
+
+shortCondition = commonOK and bearishTrend and bearishMomentum and bearSetup and
+     candleBear and extShortOK and shortQty >= qtyStep
+
+enterLong  = longCondition and strategy.position_size == 0
+enterShort = shortCondition and strategy.position_size == 0
+
+//==================================================
+// 12. TRADE STATE, ENTRIES, MANAGEMENT, EXITS
+//==================================================
+
+var float slLevel  = na
+var float tp1Level = na
+var float tp2Level = na
+var float entryPx  = na
+var float entryQty = na
+var float rDist    = na
+var bool  beDone   = false
+
+if enterLong
+    slLevel  := close - longDistance
+    rDist    := longDistance
+    tp1Level := close + rDist * partialR
+    tp2Level := close + rDist * riskReward
+    entryPx  := close
+    entryQty := longQty
+    beDone   := false
+    tradesToday += 1
+    string longMsg = "XAUUSD BUY | Entry " + str.tostring(close, format.mintick) +
+         " | SL " + str.tostring(slLevel, format.mintick) +
+         " | TP " + str.tostring(tp2Level, format.mintick)
+    strategy.entry("BUY", strategy.long, qty=longQty, alert_message=longMsg)
+
+if enterShort
+    slLevel  := close + shortDistance
+    rDist    := shortDistance
+    tp1Level := close - rDist * partialR
+    tp2Level := close - rDist * riskReward
+    entryPx  := close
+    entryQty := shortQty
+    beDone   := false
+    tradesToday += 1
+    string shortMsg = "XAUUSD SELL | Entry " + str.tostring(close, format.mintick) +
+         " | SL " + str.tostring(slLevel, format.mintick) +
+         " | TP " + str.tostring(tp2Level, format.mintick)
+    strategy.entry("SELL", strategy.short, qty=shortQty, alert_message=shortMsg)
+
+// Break-even and trailing (stop only ever moves in the trade's favour)
+if strategy.position_size > 0 and not na(entryPx)
+    if useBE and not beDone and high >= entryPx + rDist * beTriggerR
+        slLevel := math.max(slLevel, entryPx + rDist * beOffsetR)
+        beDone := true
+    if useTrailing and beDone
+        slLevel := math.max(slLevel, close - atrValue * trailMult)
+
+if strategy.position_size < 0 and not na(entryPx)
+    if useBE and not beDone and low <= entryPx - rDist * beTriggerR
+        slLevel := math.min(slLevel, entryPx - rDist * beOffsetR)
+        beDone := true
+    if useTrailing and beDone
+        slLevel := math.min(slLevel, close + atrValue * trailMult)
+
+// Exit orders (re-sent each bar so the stop can move)
+fullSize = not na(entryQty) and math.abs(strategy.position_size) >= entryQty * 0.999
+
+longLive  = (strategy.position_size > 0 or enterLong) and not holdEnded
+shortLive = (strategy.position_size < 0 or enterShort) and not holdEnded
+
+if longLive
+    if usePartial
+        if enterLong or fullSize
+            strategy.exit("BUY TP1", "BUY", qty_percent=partialPct, stop=slLevel, limit=tp1Level,
+                 alert_message="XAUUSD BUY partial exit / stop")
+        strategy.exit("BUY TP2", "BUY", stop=slLevel, limit=tp2Level,
+             alert_message="XAUUSD BUY final exit / stop")
+    else
+        strategy.exit("BUY EXIT", "BUY", stop=slLevel, limit=tp2Level,
+             alert_message="XAUUSD BUY exit")
+
+if shortLive
+    if usePartial
+        if enterShort or fullSize
+            strategy.exit("SELL TP1", "SELL", qty_percent=partialPct, stop=slLevel, limit=tp1Level,
+                 alert_message="XAUUSD SELL partial exit / stop")
+        strategy.exit("SELL TP2", "SELL", stop=slLevel, limit=tp2Level,
+             alert_message="XAUUSD SELL final exit / stop")
+    else
+        strategy.exit("SELL EXIT", "SELL", stop=slLevel, limit=tp2Level,
+             alert_message="XAUUSD SELL exit")
+
+// Force flat at end of hold session (no weekend / rollover exposure)
+if holdEnded
+    strategy.cancel_all()
+    strategy.close_all(comment="Session End")
+
+// Clear levels when flat and nothing is being entered
+if strategy.position_size == 0 and not enterLong and not enterShort
+    slLevel  := na
+    tp1Level := na
+    tp2Level := na
+    entryPx  := na
+    entryQty := na
+    rDist    := na
+    beDone   := false
+
+//==================================================
+// 13. CHART VISUALIZATION
+//==================================================
+
+plot(emaFast, "Fast EMA", color=color.green, linewidth=2)
+plot(emaSlow, "Slow EMA", color=color.red, linewidth=2)
+plot(vwapValue, "VWAP", color=color.blue, linewidth=2)
+
+plot(strategy.position_size != 0 ? slLevel : na, "Active Stop Loss", color=color.red, linewidth=2, style=plot.style_linebr)
+plot(strategy.position_size != 0 ? tp2Level : na, "Final Target", color=color.lime, linewidth=2, style=plot.style_linebr)
+plot(strategy.position_size != 0 and fullSize and usePartial ? tp1Level : na, "Partial Target", color=color.new(color.lime, 50), linewidth=1, style=plot.style_linebr)
+
+plotshape(enterLong, title="BUY SIGNAL", style=shape.labelup, location=location.belowbar,
+     color=color.green, text="BUY", textcolor=color.white, size=size.small)
+plotshape(enterShort, title="SELL SIGNAL", style=shape.labeldown, location=location.abovebar,
+     color=color.red, text="SELL", textcolor=color.white, size=size.small)
+
+// Debug (toggle in inputs)
+plotchar(showDebug and htfBullish, "15M Bullish", "H", location.top, color=color.lime)
+plotchar(showDebug and htfBearish, "15M Bearish", "H", location.top, color=color.red)
+plotchar(showDebug and bullSetup, "Bull setup", "S", location.bottom, color=color.lime)
+plotchar(showDebug and bearSetup, "Bear setup", "S", location.top, color=color.red)
+plotchar(showDebug and adxOK, "ADX OK", "A", location.bottom, color=color.aqua)
+plotchar(showDebug and volRegimeOK, "Vol regime OK", "V", location.bottom, color=color.yellow)
+
+//==================================================
+// 14. PERFORMANCE METRICS
+//==================================================
+
+closedTrades = strategy.closedtrades
+winRate = closedTrades > 0 ? strategy.wintrades / closedTrades * 100 : 0.0
+profitFactor = strategy.grossloss != 0 ? strategy.grossprofit / math.abs(strategy.grossloss) : na
+avgTrade = closedTrades > 0 ? strategy.netprofit / closedTrades : 0.0
+
+//==================================================
+// 15. DASHBOARD
+//==================================================
+
+var table dashboard = table.new(position.top_right, 2, 14, border_width=1, frame_color=color.gray)
+
+f_row(table t, int r, string k, string v, color vc) =>
+    table.cell(t, 0, r, k, bgcolor=color.rgb(45, 48, 58), text_color=color.silver, text_halign=text.align_left)
+    table.cell(t, 1, r, v, bgcolor=color.rgb(45, 48, 58), text_color=vc)
+
+if barstate.islast
+    table.cell(dashboard, 0, 0, "XAUUSD SYSTEM V3", bgcolor=color.rgb(25, 45, 80), text_color=color.white)
+    table.cell(dashboard, 1, 0, "LIVE STATUS", bgcolor=color.rgb(25, 45, 80), text_color=color.white)
+
+    f_row(dashboard, 1, "Chart", validChart ? "VALID" : "CHECK SYMBOL / TF", validChart ? color.lime : color.red)
+    f_row(dashboard, 2, "HTF Trend", htfBullish ? "BULLISH" : htfBearish ? "BEARISH" : "NEUTRAL",
+         htfBullish ? color.lime : htfBearish ? color.red : color.orange)
+    f_row(dashboard, 3, "Chart Trend", bullishTrend ? "BULLISH" : bearishTrend ? "BEARISH" : "NEUTRAL", color.white)
+    f_row(dashboard, 4, "RSI / ADX", str.tostring(rsiValue, "#.#") + " / " + str.tostring(adxValue, "#.#"), color.white)
+    f_row(dashboard, 5, "Regime", (adxOK and volRegimeOK) ? "TRADEABLE" : "FILTERED", (adxOK and volRegimeOK) ? color.lime : color.orange)
+    f_row(dashboard, 6, "Volume", volumeConfirmation ? "CONFIRMED" : "WEAK", volumeConfirmation ? color.lime : color.orange)
+    f_row(dashboard, 7, "Setup", bullSetup ? "BULL SETUP" : bearSetup ? "BEAR SETUP" : "WAIT", color.white)
+    f_row(dashboard, 8, "Position", strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT", color.white)
+    f_row(dashboard, 9, "Stop / Target", na(slLevel) ? "N/A" :
+         str.tostring(slLevel, format.mintick) + " / " + str.tostring(tp2Level, format.mintick), color.white)
+    f_row(dashboard, 10, "Today", str.tostring(tradesToday) + " trades | " + str.tostring(dayPnLPct, "#.##") + "%",
+         dailyLossHit ? color.red : color.white)
+    f_row(dashboard, 11, "Net P&L", str.tostring(strategy.netprofit, "#.##"),
+         strategy.netprofit >= 0 ? color.lime : color.red)
+    f_row(dashboard, 12, "Win % / PF", str.tostring(winRate, "#.##") + "% / " +
+         (na(profitFactor) ? "N/A" : str.tostring(profitFactor, "#.##")), color.white)
+    f_row(dashboard, 13, "Max DD / Avg", str.tostring(strategy.max_drawdown, "#.##") + " / " + str.tostring(avgTrade, "#.##"), color.white)
+
+ //==================================================
+ // 13. PROFESSIONAL CHART VISUALIZATION
+ //==================================================
+
+// ---- Main indicators
+plot(emaFast, "Fast EMA", color=color.green, linewidth=2)
+plot(emaSlow, "Slow EMA", color=color.red, linewidth=2)
+plot(vwapValue, "VWAP", color=color.blue, linewidth=2)
+
+// ---- Persistent drawing objects
+var line entryLine = na
+var line slLine    = na
+var line tp1Line   = na
+var line tp2Line   = na
+
+var label entryTag = na
+var label slTag    = na
+var label tp1Tag   = na
+var label tp2Tag   = na
+
+// ---- New BUY trade
+if enterLong
+    line.delete(entryLine)
+    line.delete(slLine)
+    line.delete(tp1Line)
+    line.delete(tp2Line)
+
+    label.delete(entryTag)
+    label.delete(slTag)
+    label.delete(tp1Tag)
+    label.delete(tp2Tag)
+
+    entryLine := line.new(bar_index, entryPx, bar_index + 1, entryPx,
+         color=color.lime, width=2, extend=extend.right)
+
+    slLine := line.new(bar_index, slLevel, bar_index + 1, slLevel,
+         color=color.red, width=2, style=line.style_solid, extend=extend.right)
+
+    tp1Line := line.new(bar_index, tp1Level, bar_index + 1, tp1Level,
+         color=color.yellow, width=2, style=line.style_dashed, extend=extend.right)
+
+    tp2Line := line.new(bar_index, tp2Level, bar_index + 1, tp2Level,
+         color=color.green, width=2, style=line.style_solid, extend=extend.right)
+
+    entryTag := label.new(bar_index, entryPx,
+         "BUY ENTRY @ " + str.tostring(entryPx, format.mintick),
+         style=label.style_label_left, color=color.green,
+         textcolor=color.white, size=size.normal)
+
+    slTag := label.new(bar_index, slLevel,
+         "STOP LOSS @ " + str.tostring(slLevel, format.mintick),
+         style=label.style_label_left, color=color.red,
+         textcolor=color.white, size=size.small)
+
+    tp1Tag := label.new(bar_index, tp1Level,
+         "TP1 @ " + str.tostring(tp1Level, format.mintick),
+         style=label.style_label_left, color=color.orange,
+         textcolor=color.white, size=size.small)
+
+    tp2Tag := label.new(bar_index, tp2Level,
+         "FINAL TARGET @ " + str.tostring(tp2Level, format.mintick),
+         style=label.style_label_left, color=color.green,
+         textcolor=color.white, size=size.small)
+
+// ---- New SELL trade
+if enterShort
+    line.delete(entryLine)
+    line.delete(slLine)
+    line.delete(tp1Line)
+    line.delete(tp2Line)
+
+    label.delete(entryTag)
+    label.delete(slTag)
+    label.delete(tp1Tag)
+    label.delete(tp2Tag)
+
+    entryLine := line.new(bar_index, entryPx, bar_index + 1, entryPx,
+         color=color.red, width=2, extend=extend.right)
+
+    slLine := line.new(bar_index, slLevel, bar_index + 1, slLevel,
+         color=color.red, width=2, style=line.style_solid, extend=extend.right)
+
+    tp1Line := line.new(bar_index, tp1Level, bar_index + 1, tp1Level,
+         color=color.yellow, width=2, style=line.style_dashed, extend=extend.right)
+
+    tp2Line := line.new(bar_index, tp2Level, bar_index + 1, tp2Level,
+         color=color.lime, width=2, style=line.style_solid, extend=extend.right)
+
+    entryTag := label.new(bar_index, entryPx,
+         "SELL ENTRY @ " + str.tostring(entryPx, format.mintick),
+         style=label.style_label_left, color=color.red,
+         textcolor=color.white, size=size.normal)
+
+    slTag := label.new(bar_index, slLevel,
+         "STOP LOSS @ " + str.tostring(slLevel, format.mintick),
+         style=label.style_label_left, color=color.red,
+         textcolor=color.white, size=size.small)
+
+    tp1Tag := label.new(bar_index, tp1Level,
+         "TP1 @ " + str.tostring(tp1Level, format.mintick),
+         style=label.style_label_left, color=color.orange,
+         textcolor=color.white, size=size.small)
+
+    tp2Tag := label.new(bar_index, tp2Level,
+         "FINAL TARGET @ " + str.tostring(tp2Level, format.mintick),
+         style=label.style_label_left, color=color.green,
+         textcolor=color.white, size=size.small)
+
+// ---- Update live SL / TP lines
+if strategy.position_size != 0
+    if not na(entryLine)
+        line.set_y1(entryLine, entryPx)
+        line.set_y2(entryLine, entryPx)
+
+    if not na(slLine)
+        line.set_y1(slLine, slLevel)
+        line.set_y2(slLine, slLevel)
+
+    if not na(tp1Line)
+        line.set_y1(tp1Line, tp1Level)
+        line.set_y2(tp1Line, tp1Level)
+
+    if not na(tp2Line)
+        line.set_y1(tp2Line, tp2Level)
+        line.set_y2(tp2Line, tp2Level)
+
+    if not na(entryTag)
+        label.set_y(entryTag, entryPx)
+        label.set_x(entryTag, bar_index + 1)
+
+    if not na(slTag)
+        label.set_y(slTag, slLevel)
+        label.set_x(slTag, bar_index + 1)
+        label.set_text(slTag, "SL @ " + str.tostring(slLevel, format.mintick))
+
+    if not na(tp1Tag)
+        label.set_y(tp1Tag, tp1Level)
+        label.set_x(tp1Tag, bar_index + 1)
+
+    if not na(tp2Tag)
+        label.set_y(tp2Tag, tp2Level)
+        label.set_x(tp2Tag, bar_index + 1)
+
+// ---- Entry arrows
+plotshape(enterLong, title="BUY SIGNAL",
+     style=shape.triangleup, location=location.belowbar,
+     color=color.lime, text="BUY", textcolor=color.white, size=size.normal)
+
+plotshape(enterShort, title="SELL SIGNAL",
+     style=shape.triangledown, location=location.abovebar,
+     color=color.red, text="SELL", textcolor=color.white, size=size.normal)
+
+// ---- Trade closure marker
+tradeClosed = strategy.closedtrades > strategy.closedtrades[1]
+
+if tradeClosed
+    lastTrade = strategy.closedtrades - 1
+    exitPrice = strategy.closedtrades.exit_price(lastTrade)
+    exitID = strategy.closedtrades.entry_id(lastTrade)
+
+    label.new(bar_index, exitPrice,
+         (exitID == "BUY" ? "BUY EXIT @ " : "SELL EXIT @ ") +
+         str.tostring(exitPrice, format.mintick),
+         style=exitID == "BUY" ? label.style_label_down : label.style_label_up,
+         color=color.orange, textcolor=color.white, size=size.small)
+
+// ---- Remove active levels when flat
+if strategy.position_size == 0 and not enterLong and not enterShort
+    line.delete(entryLine)
+    line.delete(slLine)
+    line.delete(tp1Line)
+    line.delete(tp2Line)
+
+    label.delete(entryTag)
+    label.delete(slTag)
+    label.delete(tp1Tag)
+    label.delete(tp2Tag)
+
+    entryLine := na
+    slLine := na
+    tp1Line := na
+    tp2Line := na
+
+    entryTag := na
+    slTag := na
+    tp1Tag := na
+    tp2Tag := na
+
+// ---- Debug markers
+plotchar(showDebug and htfBullish, "15M Bullish", "H",
+     location.top, color=color.lime)
+plotchar(showDebug and htfBearish, "15M Bearish", "H",
+     location.top, color=color.red)
+plotchar(showDebug and bullSetup, "Bull setup", "S",
+     location.bottom, color=color.lime)
+plotchar(showDebug and bearSetup, "Bear setup", "S",
+     location.top, color=color.red)
+plotchar(showDebug and adxOK, "ADX OK", "A",
+     location.bottom, color=color.aqua)
+plotchar(showDebug and volRegimeOK, "Vol regime OK", "V",
+     location.bottom, color=color.yellow)
