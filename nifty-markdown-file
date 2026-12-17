@@ -1,0 +1,203 @@
+TradingView Pine Script V1.3 --- Requirements & Build Specification
+1. Objective
+Build a TradingView Pine Script v6 indicator for NIFTY, BANKNIFTY and
+SENSEX charts. It should identify price-action and liquidity-based
+opportunities and display clear BUY CE or BUY PE setups.
+The indicator is a decision-support tool. It does not place option
+orders or guarantee profitable signals.
+2. Core user requirements
+Generate a separate signal at each valid setup position.
+Support multiple setups in the same trend; do not restrict the
+indicator to one setup per trend.
+Every setup must have independent trade management.
+A new setup must never overwrite the entry, stop-loss or targets of
+an earlier open setup.
+Keep historical setup and exit markers visible.
+Prevent duplicate signals on the same candle.
+Keep the dashboard compact and simple.
+Show clear setup levels: Entry, Stop Loss, Target 1 and Target
+2.
+Target 1 is a partial milestone, not a full-trade exit. After Target
+1 is hit, continue tracking the remaining position toward Target 2
+or Stop Loss.
+Preserve useful chart annotations such as structure, wedge and
+trendline labels where they are part of the existing script.
+3. Instruments and signal meaning
+Underlying chart   Bullish signal   Bearish signal
+---
+NIFTY              BUY CE           BUY PE
+BANKNIFTY          BUY CE           BUY PE
+SENSEX             BUY CE           BUY PE
+Signals are generated from the underlying index chart. The script does
+not model actual option premiums, bid/ask spreads, expiry, implied
+volatility or option Greeks.
+4. Analysis engine
+Use price action and liquidity as the primary decision inputs.
+Indicators such as EMA, VWAP, RSI, ATR and volume may be used as
+supporting filters rather than allowing them to replace market
+structure.
+4.1 Liquidity references
+Consider the following levels and events:
+Buy-side liquidity around confirmed swing highs and equal highs.
+Sell-side liquidity around confirmed swing lows and equal lows.
+Previous day high and low.
+Previous week high and low.
+Liquidity sweeps: price trades beyond a reference high/low and then
+reclaims or rejects that level.
+Confirmed swing structure and nearby opposing liquidity.
+4.2 Supply and demand
+Identify and label relevant supply and demand zones. A zone should be
+considered more meaningful when it aligns with structure, a liquidity
+event, or a strong rejection/impulse.
+Display zone boundaries and concise labels on the chart. Avoid clutter
+from excessive or obsolete zones.
+4.3 Market structure and price action
+Use relevant price-action evidence, including:
+Break of Structure (BOS).
+Change of Character (CHoCH), where implemented.
+Breakout and retest.
+Rejection from supply or demand.
+Liquidity sweep followed by reclaim.
+Strong expansion/displacement candles.
+Confirmed swing highs and lows.
+A signal should require a coherent setup, not merely a single indicator
+crossover.
+5. Signal generation
+Produce BUY CE for a valid bullish setup.
+Produce BUY PE for a valid bearish setup.
+Allow repeated valid setups in the same direction.
+Apply a configurable minimum spacing/cooldown to reduce duplicate or
+clustered signals, without imposing a one-trade-per-trend
+restriction.
+Do not print duplicate signals for the same setup on the same
+candle.
+If bullish and bearish conditions conflict on the same candle, apply
+a deterministic conflict rule (for example, choose the stronger
+setup score); do not silently print contradictory entries.
+Prefer confirmed-bar signals by default to reduce repainting. If any
+intrabar mode is offered, clearly identify its repainting
+implications.
+6. Independent setup and trade tracking
+Each signal creates its own trade record. At minimum, each record must
+store:
+Unique setup ID.
+Direction: BUY CE or BUY PE.
+Entry price and entry bar/time.
+Stop-loss price.
+Target 1 price.
+Target 2 price.
+Target 1 hit status.
+Final status: OPEN, T1 HIT, T2 HIT, STOPPED OUT, or other explicitly
+defined terminal state.
+Chart objects associated with that setup, where required.
+Use Pine Script arrays or user-defined types to maintain multiple
+records independently. Do not use one shared set of `entryPrice`,
+`stopPrice`, `target1` and `target2` variables as the sole trade state.
+6.1 Target 1 behaviour
+When Target 1 is reached, mark T1 HIT for that setup.
+Do not mark the entire trade as closed at Target 1.
+Continue tracking the remaining position for Target 2 or Stop Loss.
+When Target 2 is reached, mark T2 HIT and close tracking for
+that setup.
+If Stop Loss is reached before Target 2, mark STOPPED OUT.
+Target 1 and Target 2 status must be tracked independently for every
+setup.
+This indicator can display a partial-exit milestone, but it cannot
+execute or verify an actual partial option order.
+6.2 Same-candle ambiguity
+If a candle's high/low touches both the stop and a target, OHLC data
+alone may not reveal which was reached first. Use a conservative and
+clearly documented rule, such as Stop Loss first, unless
+lower-timeframe sequencing is explicitly implemented.
+6.3 Historical chart objects
+Keep prior setup labels and levels visible after a new setup
+appears.
+Do not move old setup levels when a new signal is generated.
+Manage Pine object limits. Retain a configurable maximum number of
+recent setups and safely remove the oldest associated lines/labels
+when necessary.
+Ensure each trade's lines and labels are associated with that
+trade's unique record.
+7. Entry, Stop Loss and targets
+For each setup, display:
+Entry --- the defined signal/entry price.
+SL --- structural invalidation, with an ATR-based fallback if
+needed.
+T1 --- first logical opposing level or risk-based target.
+T2 --- next major opposing liquidity/zone or extended risk-based
+target.
+The calculation method and risk/reward assumptions should be
+configurable and documented. Avoid presenting illustrative levels as
+guaranteed future support or resistance.
+8. Next-level roadmap from current price
+The chart should help answer: "From the current price, what is the next
+meaningful level?"
+Show the nearest relevant levels above and below current price, such as:
+Next resistance / supply / buy-side liquidity above.
+Next support / demand / sell-side liquidity below.
+Intermediate hurdle or reaction zone.
+Potential next bullish and bearish setup areas.
+Label the level type and price clearly. These are mapped reference
+areas, not predictions that price must reach them.
+9. Compact dashboard
+Do not build a large diagnostic dashboard. Use a small, readable panel
+showing only the most useful current information:
+Current directional bias.
+Latest setup direction and status.
+Latest Entry.
+Latest Stop Loss.
+Latest Target 1.
+Latest Target 2.
+Nearest support below and resistance above, if available.
+The dashboard should display the latest setup only; historical setups
+remain visible on the chart with their own levels and status.
+10. Visual conventions
+Use consistent, clearly labelled colours. Suggested convention:
+Green: bullish / BUY CE / target levels.
+Red: bearish / BUY PE / stop or bearish levels.
+Blue: entry level or neutral reference.
+Distinct labels for support, resistance, supply, demand, BSL and
+SSL.
+Every important line should have a text label and price. Do not rely on
+colour alone to communicate meaning.
+11. Reliability and testing requirements
+Before calling the script complete:
+Compile in TradingView Pine Script v6.
+Test on NIFTY, BANKNIFTY and SENSEX.
+Test on the intended chart timeframes.
+Confirm that repeated same-direction setups create separate records.
+Confirm that a new setup does not alter earlier setup levels.
+Confirm that T1 does not close the whole tracked trade.
+Confirm that T2 and Stop Loss independently terminate the correct
+setup.
+Test candles where both stop and target appear touched; verify the
+documented conservative rule.
+Check historical labels/lines and object-limit cleanup.
+Check alerts for BUY CE, BUY PE, T1 HIT, T2 HIT and STOPPED OUT, if
+alerts are included.
+Check for repainting and document any use of unconfirmed pivots or
+higher-timeframe values.
+12. Important limitations
+Index-chart signals are not equivalent to option-premium signals.
+Actual option outcomes depend on premium movement, volatility, time
+decay, liquidity, spreads and expiry.
+A chart indicator cannot guarantee execution at its displayed entry
+or exit prices.
+Support, resistance, supply, demand and liquidity levels are
+estimates derived from chart data.
+Historical signal visibility does not prove future performance.
+Backtesting and forward paper testing are required.
+13. Delivery acceptance checklist
+[ ] Pine Script v6 compiles without errors.
+[ ] Works on NIFTY, BANKNIFTY and SENSEX.
+[ ] BUY CE and BUY PE labels are unambiguous.
+[ ] Signals can occur at each valid setup, including multiple setups
+in one trend.
+[ ] Every setup has independent Entry, SL, T1 and T2.
+[ ] T1 is a partial milestone; tracking continues toward T2/SL.
+[ ] Historical setup levels and status markers remain intact.
+[ ] Liquidity sweeps, supply/demand and structure are represented.
+[ ] Nearest meaningful levels above and below current price are
+labelled.
+[ ] Dashboard is compact and shows the latest setup.
+[ ] Alerts and repainting behaviour are documented.
