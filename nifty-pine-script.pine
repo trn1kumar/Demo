@@ -1,5 +1,5 @@
 //@version=6
-indicator("PA & Liquidity Options Signals V5.2", shorttitle = "PAL V5.2", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+indicator("PA & Liquidity Options Signals V5.3", shorttitle = "PAL V5.3", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
 
 // ============================================================================
 // 1. INPUTS
@@ -33,6 +33,7 @@ bool   useChop         = input.bool(true, "Range regime: sweeps only", group = G
 int    chopLen         = input.int(20, "Efficiency ratio length", minval = 5, group = G_FILT)
 float  chopLevel       = input.float(0.15, "Efficiency ratio threshold", minval = 0.0, maxval = 1.0, step = 0.01, group = G_FILT)
 bool   needVwap        = input.bool(true, "BOS / retest must be on the VWAP side", group = G_FILT)
+string missingVwapMode = input.string("Block entries", "When VWAP is unavailable", options=["Block entries", "Allow without VWAP", "Reduce score"], group=G_FILT)
 bool   vwapAutoFut     = input.bool(true, "VWAP: use the index future automatically", group = G_FILT)
 string vwapSymIn       = input.symbol("", "VWAP source (overrides auto)", group = G_FILT)
 string confSymIn       = input.symbol("", "Confirmation index (optional)", group = G_FILT)
@@ -211,12 +212,12 @@ type Setup
 // 4. RUNTIME CHECK & GLOBAL TA / REQUEST SERIES
 // ============================================================================
 if not timeframe.isintraday
-    runtime.error("PAL V5.2 is built for intraday charts (e.g. 1, 3, 5, 15 minutes).")
+    runtime.error("PAL V5.3 is built for intraday charts (e.g. 1, 3, 5, 15 minutes).")
 
 bool  confirmed = barstate.isconfirmed
 float atrVal    = ta.rma(high - low, atrLen)
 
-int tfMins = math.max(1, timeframe.in_seconds() / 60)
+int tfMins = math.max(1, int(timeframe.in_seconds() / 60))
 int effTimeStopBars = timeStopBars == 0 ? 0 : (tfScaleTimeStop ? math.max(4, math.round(timeStopBars / tfMins)) : timeStopBars)
 
 // Round-trip cost in index points: premium points divided by the delta input (0.5 is used when the delta input is 0).
@@ -245,7 +246,7 @@ float erVal    = erPath > 0 ? erNet / erPath : 0.0
 bool  trending = erVal >= chopLevel
 
 string tickerUp    = str.upper(syminfo.ticker)
-string autoFut     = not vwapAutoFut ? "" : tickerUp == "NIFTY" ? "NSE:NIFTY1!" : tickerUp == "BANKNIFTY" ? "NSE:BANKNIFTY1!" : tickerUp == "SENSEX" ? "BSE:BSX1!" : ""
+string autoFut     = not vwapAutoFut ? "" : tickerUp == "NIFTY" ? "NSE:NIFTY1!" : tickerUp == "BANKNIFTY" ? "NSE:BANKNIFTY1!" : tickerUp == "SENSEX" ? "" : ""
 string vwapTicker  = vwapSymIn != "" ? vwapSymIn : autoFut != "" ? autoFut : syminfo.tickerid
 bool   vwapOnChart = vwapTicker == syminfo.tickerid
 
@@ -325,18 +326,19 @@ var int   dayStart   = na
 var bool  orDone     = false
 bool      orJustDone = false
 
-if newDay
-    dayOpen  := open
-    orHigh   := high
-    orLow    := low
-    dayStart := time
-    orDone   := false
-else if not orDone and not na(dayStart)
-    orHigh := math.max(orHigh, high)
-    orLow  := math.min(orLow, low)
-    if confirmed and time_close - dayStart >= orMinutes * 60000
-        orDone     := true
-        orJustDone := true
+int sessionOpen = timestamp(syminfo.timezone, year, month, dayofmonth, 9, 15)
+if newDay or na(dayStart)
+    dayOpen := open
+    orHigh := na
+    orLow := na
+    dayStart := sessionOpen
+    orDone := false
+if time >= dayStart and time < dayStart + orMinutes * 60000 and not orDone
+    orHigh := math.max(nz(orHigh, high), high)
+    orLow := math.min(nz(orLow, low), low)
+if confirmed and not orDone and not na(orHigh) and time_close >= dayStart + orMinutes * 60000
+    orDone := true
+    orJustDone := true
 
 var float swingHigh    = na
 var int   swingHighBar = na
@@ -418,7 +420,7 @@ f_sideText(int d) => d == 1 ? "BUY CE" : "BUY PE"
 f_optSide(int d)  => d == 1 ? "CE" : "PE"
 
 f_biasOk(int d, int bTrend) =>
-    not useHtf ? true : (htfAllowNeutral ? (bTrend == d or bTrend == 0) : (bTrend == d))
+    not useHtf ? true : ((htfAllowNeutral and (timeframe.in_seconds() == 180 or timeframe.in_seconds() == 300)) ? (bTrend == d or bTrend == 0) : bTrend == d)
 
 f_levelDraw(Level lv) =>
     if showLiq and not lv.daily
@@ -1005,11 +1007,15 @@ if confirmed
                     statT3Cnt += 1
                 if endAs == "STOPPED OUT"
                     statStopCnt += 1
-                    lossStreak  += 1
+                // Count consecutive net losses across all exit types.
+                float netResR = resR - setupCostR
+                if netResR > 0
+                    lossStreak := 0
+                else if netResR < 0
+                    lossStreak += 1
                 if resR > 0
                     statWins    += 1
                     statWinRSum += resR
-                    lossStreak  := 0
                 else if resR < 0
                     statLossCnt  += 1
                     statLossRSum += resR
@@ -1078,6 +1084,10 @@ if confirmed
 // ============================================================================
 // 10. CANDIDATE EVALUATION & NEW SETUPS
 // ============================================================================
+int retainedLive = 0
+for s in setups
+    if s.active or s.testActive
+        retainedLive += 1
 bool bullAtRisk = false
 bool bearAtRisk = false
 for s in setups
@@ -1093,7 +1103,8 @@ f_evaluate(int d, float stopRaw, bool isSweep, bool lvlMajor) =>
     float  sPx   = d == 1 ? stopRaw - stopBufATR * atrVal : stopRaw + stopBufATR * atrVal
     float  rk    = d * (ePx - sPx)
     float  minRk = minRiskATR * atrVal
-    if rk < minRk
+    bool validStructure = not na(rk) and rk > 0
+    if validStructure and rk < minRk
         rk  := minRk
         sPx := ePx - d * rk
 
@@ -1107,7 +1118,7 @@ f_evaluate(int d, float stopRaw, bool isSweep, bool lvlMajor) =>
     sc += f_inZone(d) ? 1 : 0
     sc += (d == 1 ? confBull : confBear) ? 1 : 0
 
-    int   needScore = vwapReady ? minScore : math.max(0, minScore - 1)
+    int   needScore = not vwapReady and missingVwapMode == "Reduce score" ? math.max(0, minScore - 1) : minScore
     float tgtBuf    = lvlTgtBufATR * atrVal
     float t1        = ePx + d * t1RR * rk
     float t2        = ePx + d * t2Eff * rk
@@ -1122,14 +1133,20 @@ f_evaluate(int d, float stopRaw, bool isSweep, bool lvlMajor) =>
     if useLevelT2 and not na(lvlT3) and math.abs(lvlT3 - ePx) <= t3MaxRR * rk
         t3 := lvlT3 - d * tgtBuf
 
-    if na(atrVal) or na(stopRaw)
+    if na(atrVal) or na(stopRaw) or atrVal <= 0
         why := "no data"
+    else if not validStructure or d * (ePx - sPx) <= 0
+        why := "invalid stop side"
+    else if needVwap and not vwapReady and missingVwapMode == "Block entries"
+        why := "VWAP unavailable"
     else if not inWindow or eodNow
         why := "outside session"
     else if inSkipWin
         why := "skipped window"
     else if skipDay
         why := "skipped weekday"
+    else if retainedLive >= maxSetups
+        why := "active setup capacity"
     else if maxPerDay > 0 and dayCount >= maxPerDay
         why := "daily cap"
     else if lossLock > 0 and lossStreak >= lossLock
@@ -1151,6 +1168,10 @@ f_evaluate(int d, float stopRaw, bool isSweep, bool lvlMajor) =>
     else if minT1Pts > 0 and math.abs(t1 - ePx) < minT1Pts
         why := "small target"
 
+    if why == "" and (d * (ePx - math.round_to_mintick(sPx)) <= 0 or d * (ePx - math.round_to_mintick(sPx)) > maxRiskATR * atrVal)
+        why := "rounded stop invalid"
+    t2 := ePx + d * math.max(d * (t2 - ePx), t1RR * rk + 0.5 * rk)
+    t3 := ePx + d * math.max(d * (t3 - ePx), d * (t2 - ePx) + 0.5 * rk)
     float t3Out = useT3 ? math.round_to_mintick(t3) : na
     [why, ePx, math.round_to_mintick(sPx), math.round_to_mintick(t1), math.round_to_mintick(t2), t3Out, sc]
 
@@ -1197,8 +1218,9 @@ if confirmed
 
 bool sigBull = false
 bool sigBear = false
+bool directionConflict = bullKind != "" and bearKind != ""
 
-if confirmed and bullKind != ""
+if confirmed and bullKind != "" and not directionConflict
     [whyB, eB, sB, t1B, t2B, t3B, scB] = f_evaluate(1, bullStopRaw, bullIsSweep, bullLvlMajor)
     bool gapB = na(lastBullBar) or bar_index - lastBullBar >= cooldownBars
     if whyB == "" and gapB
@@ -1212,7 +1234,7 @@ if confirmed and bullKind != ""
     else
         f_skipMark(1, whyB == "" ? "cooldown" : whyB)
 
-if confirmed and bearKind != ""
+if confirmed and bearKind != "" and not directionConflict
     [whyS, eS, sS, t1S, t2S, t3S, scS] = f_evaluate(-1, bearStopRaw, bearIsSweep, bearLvlMajor)
     bool gapS = na(lastBearBar) or bar_index - lastBearBar >= cooldownBars
     if whyS == "" and gapS
@@ -1311,21 +1333,14 @@ if confirmed
 // 12. SETUP CLEANUP (KEEP LAST 30)
 // ============================================================================
 while array.size(setups) > maxSetups
-    int dropIdx = 0
+    int dropIdx = na
     for [i, kept] in setups
-        if not kept.active
+        if not kept.active and not kept.testActive
             dropIdx := i
             break
+    if na(dropIdx)
+        break
     Setup oldS = array.remove(setups, dropIdx)
-    if oldS.testActive
-        // A dropped setup still counts in the "Exit-all" test: it is booked at the current close.
-        float dropR = oldS.riskPts > 0 ? oldS.dir * (close - oldS.entryPx) / oldS.riskPts : 0.0
-        testCount += 1
-        testCostR += oldS.riskPts > 0 ? costPts / oldS.riskPts : 0.0
-        testR10   += oldS.testMaxR >= 1.0 ? 1.0 : dropR
-        testR15   += oldS.testMaxR >= 1.5 ? 1.5 : dropR
-        testR20   += oldS.testMaxR >= 2.0 ? 2.0 : dropR
-        testR30   += oldS.testMaxR >= 3.0 ? 3.0 : dropR
     line.delete(oldS.entryLine)
     line.delete(oldS.stopLine)
     line.delete(oldS.t1Line)
@@ -1474,7 +1489,7 @@ if barstate.islast
             stateTxt := "RANGE: sweeps only"
             stateCol := C_ABOVE
         if needVwap and not vwapReady
-            stateTxt += " | VWAP off (no volume)"
+            stateTxt += missingVwapMode == "Block entries" ? " | VWAP unavailable: blocked" : " | VWAP unavailable: " + missingVwapMode
 
         string lastSide = "NO SETUP"
         string lastStat = "-"
@@ -1517,7 +1532,7 @@ if barstate.islast
         if not na(dnMajPx) and dnMajPx != dnPx
             dnTxt += " | " + dnMajName + " " + f_px(dnMajPx)
 
-        f_cell(0, 0, "PAL V5.2", C_TEXT)
+        f_cell(0, 0, "PAL V5.3", C_TEXT)
         f_cell(1, 0, syminfo.ticker + " " + timeframe.period + (vwapOnChart ? "" : " | VWAP " + vwapTicker), C_TEXT)
         f_cell(0, 1, "Bias (" + (htfUsable ? htfTf : "chart") + ")", C_LABEL)
         f_cell(1, 1, biasTxt, biasCol)
@@ -1582,8 +1597,8 @@ if barstate.islast
             float cfSd       = statClosed > 1 ? math.sqrt(math.max(0.0, (statNet2Sum / statClosed) - afterCostAvg * afterCostAvg) * statClosed / (statClosed - 1)) : na
             float ciMargin   = statClosed > 1 ? 1.96 * cfSd / math.sqrt(statClosed) : na
             float cfNeed     = statClosed > 1 and afterCostAvg != 0 ? math.pow(1.96 * cfSd / math.abs(afterCostAvg), 2) : na
-            string cfVerdict = statClosed < 30 ? "too few setups to judge" : (afterCostAvg - ciMargin > 0 ? "confirmed above 0" : (afterCostAvg + ciMargin < 0 ? "confirmed below 0" : "not confirmed yet"))
-            string cfNeedTxt = not na(ciMargin) and not na(cfNeed) and math.abs(afterCostAvg) <= ciMargin ? (cfNeed > 5000 ? ", more than 5000 setups needed to settle it" : ", about " + str.tostring(cfNeed, "#") + " setups needed to settle it") : ""
+            string cfVerdict = statClosed < 30 ? "too few setups to judge" : (afterCostAvg - ciMargin > 0 ? "positive sample mean" : (afterCostAvg + ciMargin < 0 ? "negative sample mean" : "inconclusive sample"))
+            string cfNeedTxt = not na(ciMargin) and not na(cfNeed) and math.abs(afterCostAvg) <= ciMargin ? (cfNeed > 5000 ? ", more than 5000 setups under independence assumption" : ", about " + str.tostring(cfNeed, "#") + " setups under independence assumption") : ""
             string cfTxt     = statClosed > 1 ? "Avg " + (afterCostAvg >= 0 ? "+" : "") + str.tostring(afterCostAvg, "#.##") + "R, margin " + str.tostring(ciMargin, "#.##") + "R | " + cfVerdict + cfNeedTxt : ""
 
             f_cell(0, 12, "Closed", C_LABEL)
@@ -1600,7 +1615,7 @@ if barstate.islast
             f_cell(1, 17, scTxt, C_TEXT)
             f_cell(0, 18, "Exit-all @ T", C_LABEL)
             f_cell(1, 18, testTxt, C_TEXT)
-            f_cell(0, 19, "After costs", C_LABEL)
+            f_cell(0, 19, "Est. net R", C_LABEL)
             f_cell(1, 19, afterCostTxt, C_TEXT)
             f_cell(0, 20, "Exit-all net", C_LABEL)
             f_cell(1, 20, exitNetTxt, C_TEXT)
