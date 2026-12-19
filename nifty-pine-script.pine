@@ -1,5 +1,5 @@
 //@version=6
-indicator("PA & Liquidity Options Signals v5", shorttitle = "PAL V5", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+indicator("PA & Liquidity Options Signals V5.1", shorttitle = "PAL V5.1", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
 
 // ============================================================================
 // 1. INPUTS
@@ -46,16 +46,16 @@ float stopBufATR      = input.float(0.15, "Stop buffer beyond structure (ATR)", 
 float minRiskATR      = input.float(0.6, "Minimum risk (ATR)", minval = 0.1, step = 0.1, group = G_RISK)
 float maxRiskATR      = input.float(2.5, "Maximum risk (ATR)", minval = 0.2, step = 0.1, group = G_RISK)
 float t1RR            = input.float(0.75, "Target 1 (R)", minval = 0.2, step = 0.05, group = G_RISK, tooltip = "Lowered from 1.0R to improve T1 hit rate across 1m/3m/5m.")
-float t2RR            = input.float(1.75, "Target 2 fallback (R)", minval = 0.5, step = 0.1, group = G_RISK)
+float t2RR            = input.float(1.75, "Target 2 fallback (R)", minval = 0.5, step = 0.1, group = G_RISK, tooltip = "Always kept at least 0.5 R beyond Target 1.")
 bool  useT3           = input.bool(true, "Target 3: keep a runner after Target 2", group = G_RISK)
-float t3RR            = input.float(2.75, "Target 3 fallback (R)", minval = 1.0, step = 0.1, group = G_RISK)
+float t3RR            = input.float(2.75, "Target 3 fallback (R)", minval = 1.0, step = 0.1, group = G_RISK, tooltip = "Always kept at least 0.5 R beyond Target 2.")
 bool  useLevelT2      = input.bool(true, "Targets 2 and 3 at the next major levels", group = G_RISK)
 float t2MaxRR         = input.float(4.0, "Target 2 at a level: max distance (R)", minval = 1.0, step = 0.5, group = G_RISK)
 float t3MaxRR         = input.float(6.0, "Target 3 at a level: max distance (R)", minval = 1.5, step = 0.5, group = G_RISK)
 float lvlTgtBufATR    = input.float(0.10, "Level target: stop short of level by (ATR)", minval = 0.0, step = 0.05, group = G_RISK)
 float bookT1Pct       = input.float(65.0, "Position booked at Target 1 (%)", minval = 10.0, maxval = 90.0, step = 5.0, group = G_RISK)
 float bookT2Pct       = input.float(20.0, "Position booked at Target 2 (%)", minval = 5.0, maxval = 90.0, step = 5.0, group = G_RISK)
-float minRoomR        = input.float(0.75, "Min room to next major level (R, 0 = off)", minval = 0.0, step = 0.25, group = G_RISK, tooltip = "Relaxed from 1.5R to recover 3m/5m moves.")
+float minRoomR        = input.float(1.25, "Min room to next major level (R, 0 = off)", minval = 0.0, step = 0.25, group = G_RISK, tooltip = "A major level closer than this cancels the setup. Keep it at Target 1 + 0.5 R so that no major level sits between Target 1 and the area where Target 2 is searched.")
 float minT1Pts        = input.float(0.0, "Min Target 1 distance in points (0 = off)", minval = 0.0, group = G_RISK)
 bool  beAfterT1       = input.bool(true, "Move stop to entry after Target 1", group = G_RISK)
 bool  trailAfterT2    = input.bool(true, "Move stop to Target 1 after Target 2", group = G_RISK)
@@ -210,7 +210,7 @@ type Setup
 // 4. RUNTIME CHECK & GLOBAL TA / REQUEST SERIES
 // ============================================================================
 if not timeframe.isintraday
-    runtime.error("PAL V5 is built for intraday charts (e.g. 1, 3, 5, 15 minutes).")
+    runtime.error("PAL V5.1 is built for intraday charts (e.g. 1, 3, 5, 15 minutes).")
 
 bool  confirmed = barstate.isconfirmed
 float atrVal    = ta.rma(high - low, atrLen)
@@ -220,6 +220,8 @@ int effTimeStopBars = timeStopBars == 0 ? 0 : (tfScaleTimeStop ? math.max(4, mat
 
 float fracT1 = bookT1Pct / 100.0
 float fracT2 = useT3 ? math.min(bookT2Pct / 100.0, 1.0 - fracT1) : 0.0
+float t2Eff  = math.max(t2RR, t1RR + 0.5)
+float t3Eff  = math.max(t3RR, t2Eff + 0.5)
 
 float prevLow   = low[1]
 float prevHigh  = high[1]
@@ -300,6 +302,8 @@ f_prevStructTrend(int len) =>
     else if not na(fsl) and close < fsl
         ftr := -1
         fsl := na
+    // [1] the trend at the close of the previous bias-timeframe bar. The request below uses lookahead_on,
+    // so without [1] past bars read a bias bar that has not closed yet, and live signals repaint.
     ftr
 
 int  htfTrendReq = request.security(syminfo.tickerid, htfTf, f_prevStructTrend(htfPivotLen), lookahead = barmerge.lookahead_on)
@@ -1491,7 +1495,7 @@ if barstate.islast
         if not na(dnMajPx) and dnMajPx != dnPx
             dnTxt += " | " + dnMajName + " " + f_px(dnMajPx)
 
-        f_cell(0, 0, "PAL V5", C_TEXT)
+        f_cell(0, 0, "PAL V5.1", C_TEXT)
         f_cell(1, 0, syminfo.ticker + " " + timeframe.period + (vwapOnChart ? "" : " | VWAP " + vwapTicker), C_TEXT)
         f_cell(0, 1, "Bias (" + (htfUsable ? htfTf : "chart") + ")", C_LABEL)
         f_cell(1, 1, biasTxt, biasCol)
@@ -1523,13 +1527,15 @@ if barstate.islast
             float avgPrem = optDelta > 0 ? avgPts * optDelta : 0.0
             float avgWinR = statWins > 0 ? statWinRSum / statWins : 0.0
             float avgLosR = statLossCnt > 0 ? statLossRSum / statLossCnt : 0.0
+            float needPct = statWins > 0 and statLossCnt > 0 and avgWinR > 0 and avgLosR < 0 ? 100.0 * (-avgLosR) / (avgWinR - avgLosR) : na
+            string needTxt = na(needPct) ? "" : ", needs " + str.tostring(needPct, "#.#") + "%"
 
             float pctT1   = statClosed > 0 ? 100.0 * statT1Cnt / statClosed : 0.0
             float pctT2   = statClosed > 0 ? 100.0 * statT2Cnt / statClosed : 0.0
             float pctT3   = statClosed > 0 ? 100.0 * statT3Cnt / statClosed : 0.0
             float pctStop = statClosed > 0 ? 100.0 * statStopCnt / statClosed : 0.0
 
-            string closedLine = str.tostring(statClosed) + " | " + str.tostring(statWins) + " pos (" + str.tostring(winPct, "#.#") + "%) | " + (statR >= 0 ? "+" : "") + str.tostring(statR, "#.##") + "R"
+            string closedLine = str.tostring(statClosed) + " | " + str.tostring(statWins) + " pos (" + str.tostring(winPct, "#.#") + "%" + needTxt + ") | " + (statR >= 0 ? "+" : "") + str.tostring(statR, "#.##") + "R"
             string perLine    = "Avg " + (avgR >= 0 ? "+" : "") + str.tostring(avgR, "#.##") + "R | " + (avgPts >= 0 ? "+" : "") + str.tostring(avgPts, "#.#") + " pts" + (optDelta > 0 ? " (~" + (avgPrem >= 0 ? "+" : "") + str.tostring(avgPrem, "#.#") + " prem)" : "") + " | W " + str.tostring(avgWinR, "#.##") + "R / L " + str.tostring(avgLosR, "#.##") + "R"
             string reachLine  = "T1 " + str.tostring(pctT1, "#.#") + "% | T2 " + str.tostring(pctT2, "#.#") + "% | T3 " + str.tostring(pctT3, "#.#") + "% | SL " + str.tostring(pctStop, "#.#") + "%"
             string typeTxt    = f_statTxt("SWP-M", array.get(typeCount, 0), array.get(typeR, 0)) + "  " + f_statTxt("SWP-m", array.get(typeCount, 1), array.get(typeR, 1)) + "  " + f_statTxt("RET", array.get(typeCount, 2), array.get(typeR, 2)) + "  " + f_statTxt("BOS", array.get(typeCount, 3), array.get(typeR, 3))
