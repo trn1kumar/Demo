@@ -1,6 +1,4 @@
-VE. 15 NIFTY |
-
-WAP NSE:NIFTY1!
+NATY I WAS NE:NIFTY11
 
 Bias (15)
 
@@ -12,23 +10,17 @@ NO TRADE: outside session
 
 Watch
 
-30
-
-3 0.25 0.5 0
-
 BUY CF #40 CHOCH
+
+Latest-sel 3 0.25 0.5 0
 
 0.5 0930-1445
 
 1330-1445
 
-15 15
+15 15 15 0
 
-15 0
-
-25.679
-
-65.....
+25.679.65
 
 Status
 
@@ -36,19 +28,19 @@ STOPPED OUT (-1R)
 
 Buy zone
 
-Entry / SL
+Entry SL
 
-25752.30/25740.90
+25750/25740.90
 
-T1/T2/T3
+T1 123
 
-25760.85/25772.25/25783.60
+2760.85/25772.25 / 25783.60
 
 Option
 
 ATM 25750 CE
 
-Above
+Love
 
 Round 25900.00 | PWH 26142.05
 
@@ -58,28 +50,30 @@ Demand 25803.30 | ORH 25716.70
 
 Closed
 
-40 | 24 pos (60%, needs 55.4%) | +3.32R
+401 24 pos (60%, needs 56%) | +2.9R
 
 Per setup
 
-Avg +0.08R | +1.7 pts (-+0.9 prem) | W 0.81R/L-1R
+Avg +0.07R | +1.4 pts (~+0.7 prem) | W 0.79R/L-1R
 
 Reached
 
-T1 57.5% | T2 35% | T3 12.5% | SL 40%
+T1 57.5% | T2 32.5% | T3 12.5% | SL 40%
 
 By type
 
-SWP-M: 2 (-0.5R) SWP-m: 21 (+1.7R) RET: 0 (+OR) BOS: 17 (+2.2R)
+SWP-M: 2 (-0.5R) SWP-m: 23 (+2.6R) RET: 0 (+OR) BOS: 15 (+0.8R)
 
 By time
 
-AM: 25 (+1.2R) Mid: 15 (+2.1R) PM: 0 (+OR)
+AM: 25 (+1.2R) Mid: 15 (+1.7R) PM: 0 (+OR)
 
 By score
 
-<=4: 17 (+4.9R) 5: 22 (-0.6R) 6:1 (-1R) 7+: 0 (+OR)
+<=4: 19 (+5.9R) 5: 20 (-2R) 6: 1 (-1R) 7+: 0 (+0R)
 
 Exit-all @T
 
-n=40 | 1R:+8 1.5R:+12.5 2R:+11 3R:+12
+n=40 | 1R:+4 1.5R:+10 2R:+8 3R:+8
+
++
