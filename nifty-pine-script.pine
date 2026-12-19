@@ -1,5 +1,5 @@
 //@version=6
-indicator("PA & Liquidity Options Signals V5.1", shorttitle = "PAL V5.1", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+indicator("PA & Liquidity Options Signals V5.2", shorttitle = "PAL V5.2", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
 
 // ============================================================================
 // 1. INPUTS
@@ -74,6 +74,7 @@ bool  alertWatch   = input.bool(true, "Early warning: include in alerts", group 
 string G_OPT = "6. Option helper"
 float  strikeStepIn = input.float(0.0, "Strike step (0 = auto)", minval = 0.0, group = G_OPT)
 float  optDelta     = input.float(0.5, "Delta for premium estimate (0 = hide)", minval = 0.0, maxval = 1.0, step = 0.05, group = G_OPT)
+float  costPrem     = input.float(1.5, "Cost per round trip (premium points, 0 = off)", minval = 0.0, step = 0.25, group = G_OPT, tooltip = "Brokerage, taxes, spread and slippage for one buy and one sell, in option premium points per unit (not per lot). Used only for the dashboard rows After costs, Exit-all net and Confirm.")
 string ceSymIn      = input.symbol("", "CE contract (optional)", group = G_OPT)
 string peSymIn      = input.symbol("", "PE contract (optional)", group = G_OPT)
 
@@ -210,7 +211,7 @@ type Setup
 // 4. RUNTIME CHECK & GLOBAL TA / REQUEST SERIES
 // ============================================================================
 if not timeframe.isintraday
-    runtime.error("PAL V5.1 is built for intraday charts (e.g. 1, 3, 5, 15 minutes).")
+    runtime.error("PAL V5.2 is built for intraday charts (e.g. 1, 3, 5, 15 minutes).")
 
 bool  confirmed = barstate.isconfirmed
 float atrVal    = ta.rma(high - low, atrLen)
@@ -218,6 +219,9 @@ float atrVal    = ta.rma(high - low, atrLen)
 int tfMins = math.max(1, timeframe.in_seconds() / 60)
 int effTimeStopBars = timeStopBars == 0 ? 0 : (tfScaleTimeStop ? math.max(4, math.round(timeStopBars / tfMins)) : timeStopBars)
 
+// Round-trip cost in index points: premium points divided by the delta input (0.5 is used when the delta input is 0).
+float costPts   = costPrem / (optDelta > 0 ? optDelta : 0.5)
+var float statCostR = 0.0
 float fracT1 = bookT1Pct / 100.0
 float fracT2 = useT3 ? math.min(bookT2Pct / 100.0, 1.0 - fracT1) : 0.0
 float t2Eff  = math.max(t2RR, t1RR + 0.5)
@@ -392,6 +396,12 @@ var float testR10   = 0.0
 var float testR15   = 0.0
 var float testR20   = 0.0
 var float testR30   = 0.0
+var float testCostR   = 0.0
+var float statNet2Sum = 0.0
+var int   winStart    = time
+var int   winDays     = 0
+if newDay or bar_index == 0
+    winDays += 1
 
 var box    watchBoxBull  = na
 var label  watchLblBull  = na
@@ -984,6 +994,9 @@ if confirmed
                 statClosed += 1
                 statR      += resR
                 statPtsSum += resR * s.riskPts
+                float setupCostR = s.riskPts > 0 ? costPts / s.riskPts : 0.0
+                statCostR += setupCostR
+                statNet2Sum += (resR - setupCostR) * (resR - setupCostR)
                 if s.t1Hit
                     statT1Cnt += 1
                 if s.t2Hit
@@ -1056,6 +1069,7 @@ if confirmed
                 s.testActive := false
                 s.testEndR   := s.riskPts > 0 ? s.dir * (tOutPx - s.entryPx) / s.riskPts : 0.0
                 testCount    += 1
+                testCostR += s.riskPts > 0 ? costPts / s.riskPts : 0.0
                 testR10      += s.testMaxR >= 1.0 ? 1.0 : s.testEndR
                 testR15      += s.testMaxR >= 1.5 ? 1.5 : s.testEndR
                 testR20      += s.testMaxR >= 2.0 ? 2.0 : s.testEndR
@@ -1304,12 +1318,14 @@ while array.size(setups) > maxSetups
             break
     Setup oldS = array.remove(setups, dropIdx)
     if oldS.testActive
-        float closeR = oldS.riskPts > 0 ? oldS.dir * (close - oldS.entryPx) / oldS.riskPts : 0.0
+        // A dropped setup still counts in the "Exit-all" test: it is booked at the current close.
+        float dropR = oldS.riskPts > 0 ? oldS.dir * (close - oldS.entryPx) / oldS.riskPts : 0.0
         testCount += 1
-        testR10   += oldS.testMaxR >= 1.0 ? 1.0 : closeR
-        testR15   += oldS.testMaxR >= 1.5 ? 1.5 : closeR
-        testR20   += oldS.testMaxR >= 2.0 ? 2.0 : closeR
-        testR30   += oldS.testMaxR >= 3.0 ? 3.0 : closeR
+        testCostR += oldS.riskPts > 0 ? costPts / oldS.riskPts : 0.0
+        testR10   += oldS.testMaxR >= 1.0 ? 1.0 : dropR
+        testR15   += oldS.testMaxR >= 1.5 ? 1.5 : dropR
+        testR20   += oldS.testMaxR >= 2.0 ? 2.0 : dropR
+        testR30   += oldS.testMaxR >= 3.0 ? 3.0 : dropR
     line.delete(oldS.entryLine)
     line.delete(oldS.stopLine)
     line.delete(oldS.t1Line)
@@ -1354,7 +1370,7 @@ f_roadmap(float px, string txt, color tc) =>
         array.push(rmLabels, label.new(bar_index + ROADMAP_LEN, px, txt, style = label.style_label_left, color = color.new(tc, 100), textcolor = tc, size = size.small))
     true
 
-var table dash = table.new(position.top_right, 2, 19, bgcolor = C_PANEL, frame_color = C_MUTED, frame_width = 1, border_color = color.new(C_MUTED, 70), border_width = 1)
+var table dash = table.new(position.top_right, 2, 23, bgcolor = C_PANEL, frame_color = C_MUTED, frame_width = 1, border_color = color.new(C_MUTED, 70), border_width = 1)
 
 f_cell(int col, int row, string txt, color c) =>
     table.cell(dash, col, row, txt, text_color = c, text_halign = text.align_left, text_size = size.small, bgcolor = C_PANEL)
@@ -1501,7 +1517,7 @@ if barstate.islast
         if not na(dnMajPx) and dnMajPx != dnPx
             dnTxt += " | " + dnMajName + " " + f_px(dnMajPx)
 
-        f_cell(0, 0, "PAL V5.1", C_TEXT)
+        f_cell(0, 0, "PAL V5.2", C_TEXT)
         f_cell(1, 0, syminfo.ticker + " " + timeframe.period + (vwapOnChart ? "" : " | VWAP " + vwapTicker), C_TEXT)
         f_cell(0, 1, "Bias (" + (htfUsable ? htfTf : "chart") + ")", C_LABEL)
         f_cell(1, 1, biasTxt, biasCol)
@@ -1550,6 +1566,26 @@ if barstate.islast
             string scTxt      = f_statTxt("<=4", array.get(scoreCount, 0), array.get(scoreR, 0)) + "  " + f_statTxt("5", array.get(scoreCount, 1), array.get(scoreR, 1)) + "  " + f_statTxt("6", array.get(scoreCount, 2), array.get(scoreR, 2)) + "  " + f_statTxt("7+", array.get(scoreCount, 3), array.get(scoreR, 3))
             string testTxt    = "n=" + str.tostring(testCount) + " | 1R:" + (testR10 >= 0 ? "+" : "") + str.tostring(testR10, "#.#") + "  1.5R:" + (testR15 >= 0 ? "+" : "") + str.tostring(testR15, "#.#") + "  2R:" + (testR20 >= 0 ? "+" : "") + str.tostring(testR20, "#.#") + "  3R:" + (testR30 >= 0 ? "+" : "") + str.tostring(testR30, "#.#")
 
+            float afterCostR   = statR - statCostR
+            float afterCostAvg = statClosed > 0 ? afterCostR / statClosed : 0.0
+            float costAvgR     = statClosed > 0 ? statCostR / statClosed : 0.0
+            string afterCostTxt = (afterCostR >= 0 ? "+" : "") + str.tostring(afterCostR, "#.##") + "R | Avg " + (afterCostAvg >= 0 ? "+" : "") + str.tostring(afterCostAvg, "#.##") + "R (" + str.tostring(costAvgR, "#.##") + "R cost per setup)"
+
+            float exitNet10 = testR10 - testCostR
+            float exitNet15 = testR15 - testCostR
+            float exitNet20 = testR20 - testCostR
+            float exitNet30 = testR30 - testCostR
+            string exitNetTxt = "1R:" + (exitNet10 >= 0 ? "+" : "") + str.tostring(exitNet10, "#.#") + "  1.5R:" + (exitNet15 >= 0 ? "+" : "") + str.tostring(exitNet15, "#.#") + "  2R:" + (exitNet20 >= 0 ? "+" : "") + str.tostring(exitNet20, "#.#") + "  3R:" + (exitNet30 >= 0 ? "+" : "") + str.tostring(exitNet30, "#.#")
+
+            string winTxt = str.tostring(winDays) + " days | " + str.tostring(winDays > 0 ? statClosed / winDays : 0.0, "#.##") + " setups/day | " + str.format_time(winStart, "dd MMM yyyy", syminfo.timezone) + " to " + str.format_time(time, "dd MMM yyyy", syminfo.timezone)
+
+            float cfSd       = statClosed > 1 ? math.sqrt(math.max(0.0, (statNet2Sum / statClosed) - afterCostAvg * afterCostAvg) * statClosed / (statClosed - 1)) : na
+            float ciMargin   = statClosed > 1 ? 1.96 * cfSd / math.sqrt(statClosed) : na
+            float cfNeed     = statClosed > 1 and afterCostAvg != 0 ? math.pow(1.96 * cfSd / math.abs(afterCostAvg), 2) : na
+            string cfVerdict = statClosed < 30 ? "too few setups to judge" : (afterCostAvg - ciMargin > 0 ? "confirmed above 0" : (afterCostAvg + ciMargin < 0 ? "confirmed below 0" : "not confirmed yet"))
+            string cfNeedTxt = not na(ciMargin) and not na(cfNeed) and math.abs(afterCostAvg) <= ciMargin ? (cfNeed > 5000 ? ", more than 5000 setups needed to settle it" : ", about " + str.tostring(cfNeed, "#") + " setups needed to settle it") : ""
+            string cfTxt     = statClosed > 1 ? "Avg " + (afterCostAvg >= 0 ? "+" : "") + str.tostring(afterCostAvg, "#.##") + "R, margin " + str.tostring(ciMargin, "#.##") + "R | " + cfVerdict + cfNeedTxt : ""
+
             f_cell(0, 12, "Closed", C_LABEL)
             f_cell(1, 12, closedLine, C_TEXT)
             f_cell(0, 13, "Per setup", C_LABEL)
@@ -1564,8 +1600,16 @@ if barstate.islast
             f_cell(1, 17, scTxt, C_TEXT)
             f_cell(0, 18, "Exit-all @ T", C_LABEL)
             f_cell(1, 18, testTxt, C_TEXT)
+            f_cell(0, 19, "After costs", C_LABEL)
+            f_cell(1, 19, afterCostTxt, C_TEXT)
+            f_cell(0, 20, "Exit-all net", C_LABEL)
+            f_cell(1, 20, exitNetTxt, C_TEXT)
+            f_cell(0, 21, "Window", C_LABEL)
+            f_cell(1, 21, winTxt, C_TEXT)
+            f_cell(0, 22, "Confirm", C_LABEL)
+            f_cell(1, 22, cfTxt, C_TEXT)
         else
-            for r = 12 to 18
+            for r = 12 to 22
                 f_cell(0, r, "", C_PANEL)
                 f_cell(1, r, "", C_PANEL)
 
