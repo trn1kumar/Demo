@@ -1,908 +1,1252 @@
+
 //@version=6
-// =====================================================================
-// NSE Liquidity Setups v1.5 — INDICATOR (BUY CE / BUY PE decision support)
-// Chart: NIFTY, BANKNIFTY or SENSEX index, intraday (1m–15m).
-// Signals come from the INDEX chart. Futures are used only for volume/VWAP.
-//
-// Rules in one place
-//  * Signals are generated at bar CLOSE; assumed entry = NEXT BAR OPEN.
-//  * Stop-first: if one candle touches both stop and target, the stop wins.
-//  * T1 is a partial milestone (SL moves to entry); tracking continues to T2/SL.
-//  * No-trade priority: FUTURES DATA UNAVAILABLE > WRONG SESSION > GAP SETTLING
-//    > TWO STOP-OUTS > DAILY LIMIT (global); then per setup: CHOP > AGAINST BIAS
-//    > WIDE STOP > NO ROOM > LOW SCORE > COOLDOWN.
-//  * Repainting: all state changes happen on confirmed bars. Swing pivots are
-//    confirmed after `swLen` bars; 15m bias and previous-week levels use the
-//    previous completed higher-timeframe bar (no lookahead leak).
-//  * Not option-premium signals. Not financial advice. Paper-test first.
-// =====================================================================
-indicator("NSE Liquidity Setups v1.5", shorttitle = "NSE-LQ v1.5", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 60, max_bars_back = 500)
+indicator("PA & Liquidity Options Signals V4", shorttitle="PAL V4", overlay=true,
+     max_lines_count=500, max_labels_count=500, max_boxes_count=300)
 
-// =====================================================================
-// SHARED ENGINE v1.5 (identical in indicator and strategy twin)
-// All stateful logic runs on CONFIRMED bars only (barstate.isconfirmed).
-// =====================================================================
+//=============================================================================
+// 1. INPUTS
+//=============================================================================
 
-// ---------------------------- INPUTS ---------------------------------
-gD = "1 · Data & session"
-futIn      = input.string("", "Futures symbol (blank = auto)", group = gD, tooltip = "Blank = NIFTY→NSE:NIFTY1!, BANKNIFTY→NSE:BANKNIFTY1!, SENSEX→BSE:SENSEX1!. Used ONLY for volume and VWAP. Structure and levels come from the chart symbol. No futures data = NO TRADE.")
-sessIn     = input.session("0915-1530", "Regular session (Asia/Kolkata)", group = gD)
-entryStart = input.int(925, "Entry window start (HHMM)", minval = 0, maxval = 2359, group = gD)
-entryEnd   = input.int(1430, "Entry window end (HHMM)", minval = 0, maxval = 2359, group = gD)
-eodOn      = input.bool(true, "Exit open setups at end of day", group = gD)
-eodHHMM    = input.int(1515, "End-of-day exit time (HHMM, bar close)", minval = 0, maxval = 2359, group = gD)
-gapMinAtr  = input.float(0.5, "Opening gap that needs settling (ATR)", minval = 0.1, maxval = 5.0, step = 0.1, group = gD)
-gapBlock   = input.int(3, "Bars to wait after such a gap", minval = 0, maxval = 20, group = gD)
+string G_STRUCT = "1. Structure and liquidity"
+int pivotLen = input.int(5, "Swing pivot length", minval=2, group=G_STRUCT)
+int maxSwings = input.int(8, "Swing levels kept per side", minval=2, maxval=20, group=G_STRUCT)
+float eqTolATR = input.float(0.10, "Equal high/low tolerance (ATR)", minval=0, step=0.05, group=G_STRUCT)
+int sweepMaxBars = input.int(3, "Sweep reclaim window", minval=1, maxval=10, group=G_STRUCT)
+string htfTf = input.timeframe("15", "Higher timeframe bias", group=G_STRUCT)
+int htfPivotLen = input.int(3, "HTF pivot length", minval=2, group=G_STRUCT)
 
-gS = "2 · Structure & bias"
-swLen        = input.int(3, "Swing pivot bars (left = right)", minval = 2, maxval = 10, group = gS)
-htfTf        = input.timeframe("15", "Bias timeframe", group = gS)
-htfLen       = input.int(2, "Bias swing pivot bars", minval = 1, maxval = 6, group = gS)
-erLen        = input.int(20, "Efficiency-ratio length", minval = 5, maxval = 60, group = gS)
-erMin        = input.float(0.25, "Range regime below ER", minval = 0.05, maxval = 0.6, step = 0.01, group = gS)
-orMin        = input.int(15, "Opening range (minutes)", minval = 5, maxval = 60, group = gS)
-allowCounter = input.bool(false, "Allow counter-bias setups", group = gS)
+string G_SETUP = "2. Setup logic"
+bool useSweep = input.bool(true, "Sweep and reclaim", group=G_SETUP)
+bool useBreak = input.bool(true, "BOS / CHOCH with displacement", group=G_SETUP)
+bool useRetest = input.bool(true, "Break and retest", group=G_SETUP)
+float dispRangeATR = input.float(1.0, "Displacement: minimum range (ATR)", minval=0.1, step=0.1, group=G_SETUP)
+float dispBodyPct = input.float(0.60, "Displacement: minimum body/range", minval=0.1, maxval=1, step=0.05, group=G_SETUP)
+float rejectionPos = input.float(0.60, "Rejection close position", minval=0.5, maxval=1, step=0.05, group=G_SETUP)
+int retestBars = input.int(12, "Retest validity bars", minval=1, group=G_SETUP)
+float retestTolATR = input.float(0.20, "Retest tolerance (ATR)", minval=0, step=0.05, group=G_SETUP)
+int minScore = input.int(4, "Minimum setup score", minval=0, maxval=10, group=G_SETUP)
+int cooldownBars = input.int(3, "Same-direction cooldown", minval=1, group=G_SETUP)
+bool noAddAtRisk = input.bool(true, "One unproven setup per direction", group=G_SETUP)
 
-gA = "3 · ATR multiples"
-atrLen     = input.int(14, "ATR length", minval = 5, maxval = 50, group = gA)
-eqTol      = input.float(0.15, "Equal high/low tolerance", minval = 0.02, maxval = 0.5, step = 0.01, group = gA)
-sweepBuf   = input.float(0.05, "Sweep penetration", minval = 0.0, maxval = 0.5, step = 0.01, group = gA)
-reclaimBars= input.int(3, "Bars allowed to reclaim a sweep", minval = 1, maxval = 10, group = gA)
-bosBuf     = input.float(0.10, "Close-through buffer (break)", minval = 0.0, maxval = 0.5, step = 0.01, group = gA)
-dispAtr    = input.float(0.8, "Displacement body (ATR)", minval = 0.3, maxval = 3.0, step = 0.1, group = gA)
-dispRatio  = input.float(0.6, "Displacement body / range", minval = 0.3, maxval = 0.95, step = 0.05, group = gA)
-zonePad    = input.float(0.10, "Zone / retest padding", minval = 0.0, maxval = 0.5, step = 0.01, group = gA)
-stopBuf    = input.float(0.20, "Stop buffer beyond wick", minval = 0.0, maxval = 1.0, step = 0.05, group = gA)
-minRisk    = input.float(0.6, "Minimum risk", minval = 0.2, maxval = 3.0, step = 0.1, group = gA)
-maxRisk    = input.float(2.0, "Maximum risk (above = cancel)", minval = 0.5, maxval = 6.0, step = 0.1, group = gA)
-minRoom    = input.float(1.0, "Minimum room to next major level", minval = 0.0, maxval = 5.0, step = 0.1, group = gA)
-retestBars = input.int(20, "Bars a broken level stays retestable", minval = 3, maxval = 100, group = gA)
+string G_FILTER = "3. Filters"
+bool useHtf = input.bool(true, "Use higher timeframe structure bias", group=G_FILTER)
+bool useChop = input.bool(true, "Range regime: allow sweeps only", group=G_FILTER)
+int chopLen = input.int(20, "Efficiency ratio length", minval=5, group=G_FILTER)
+float chopLevel = input.float(0.15, "Efficiency ratio threshold", minval=0, maxval=1, step=0.01, group=G_FILTER)
+bool needVwap = input.bool(true, "Require VWAP side for BOS/retest", group=G_FILTER)
+bool vwapAutoFut = input.bool(true, "Automatically use index future VWAP", group=G_FILTER)
+string vwapSymIn = input.symbol("", "VWAP source override", group=G_FILTER)
+string confSymIn = input.symbol("", "Confirmation index (optional)", group=G_FILTER)
+int maxPerDay = input.int(6, "Maximum setups per day (0 = unlimited)", minval=0, group=G_FILTER)
+int lossLock = input.int(2, "Pause after consecutive losing setups (0 = off)", minval=0, group=G_FILTER)
+string expiryDow = input.string("None", "Skip weekday", options=["None","Mon","Tue","Wed","Thu","Fri"], group=G_FILTER)
 
-gT = "4 · Targets & rules"
-rr1        = input.float(1.0, "T1 (R multiple)", minval = 0.5, maxval = 3.0, step = 0.1, group = gT)
-rr2        = input.float(2.0, "T2 fallback (R multiple)", minval = 1.0, maxval = 6.0, step = 0.1, group = gT)
-maxReach   = input.float(5.0, "T2 may use a major level within (ATR)", minval = 1.0, maxval = 15.0, step = 0.5, group = gT)
-partialPct = input.float(50.0, "Partial taken at T1 (%)", minval = 10.0, maxval = 90.0, step = 5.0, group = gT) / 100.0
-minScore   = input.int(5, "Minimum score", minval = 1, maxval = 10, group = gT)
-cooldown   = input.int(6, "Cooldown bars (same direction)", minval = 0, maxval = 50, group = gT)
-maxDaily   = input.int(4, "Max setups per day", minval = 1, maxval = 20, group = gT)
-timeStop   = input.int(36, "Time stop in bars before T1 (0 = off)", minval = 0, maxval = 200, group = gT)
-maxSetups  = input.int(15, "Setups kept on chart", minval = 3, maxval = 40, group = gT)
-showDash   = input.bool(true, "Show dashboard", group = gT)
-showRoad   = input.bool(true, "Show next-level labels", group = gT)
+string G_RISK = "4. Risk and targets"
+int atrLen = input.int(14, "ATR length", minval=1, group=G_RISK)
+float stopBufATR = input.float(0.15, "Stop buffer beyond structure (ATR)", minval=0, step=0.05, group=G_RISK)
+float minRiskATR = input.float(0.60, "Minimum risk (ATR)", minval=0.1, step=0.1, group=G_RISK)
+float maxRiskATR = input.float(2.50, "Maximum risk (ATR)", minval=0.2, step=0.1, group=G_RISK)
+float t1RR = input.float(1.0, "Target 1 (R)", minval=0.2, step=0.1, group=G_RISK)
+float t2RRIn = input.float(2.0, "Target 2 fallback (R)", minval=0.5, step=0.1, group=G_RISK)
+bool useT3 = input.bool(true, "Enable Target 3 runner", group=G_RISK)
+float t3RRIn = input.float(3.0, "Target 3 fallback (R)", minval=1, step=0.1, group=G_RISK)
+bool useLevelTargets = input.bool(true, "Use next major liquidity for T2/T3", group=G_RISK)
+float t2MaxRR = input.float(4.0, "Maximum T2 level distance (R)", minval=1, step=0.5, group=G_RISK)
+float t3MaxRR = input.float(6.0, "Maximum T3 level distance (R)", minval=1.5, step=0.5, group=G_RISK)
+float targetBufferATR = input.float(0.10, "Stop short of liquidity target (ATR)", minval=0, step=0.05, group=G_RISK)
+float bookT1Pct = input.float(50, "Position booked at T1 (%)", minval=10, maxval=90, step=5, group=G_RISK)
+float bookT2Pct = input.float(25, "Position booked at T2 (%)", minval=5, maxval=90, step=5, group=G_RISK)
+float minRoomR = input.float(1.0, "Minimum room to next major level (R, 0 = off)", minval=0, step=0.25, group=G_RISK)
+float minT1Points = input.float(0, "Minimum T1 distance (points)", minval=0, group=G_RISK)
+bool beAfterT1 = input.bool(true, "Move stop to breakeven after T1", group=G_RISK)
+bool trailAfterT2 = input.bool(true, "Move stop to T1 after T2", group=G_RISK)
+int timeStopBars = input.int(12, "Time stop if T1 not reached (0 = off)", minval=0, group=G_RISK)
+int maxSetups = input.int(30, "Setups retained", minval=5, maxval=40, group=G_RISK)
 
-tz         = "Asia/Kolkata"
-pauseN     = 2
-maxLevels  = 28
-maxZones   = 6
+string G_ENTRY = "5. Buy zone and early warnings"
+bool showBox = input.bool(true, "Show buy zone", group=G_ENTRY)
+int entryBars = input.int(3, "Buy zone validity bars", minval=1, maxval=20, group=G_ENTRY)
+float chaseR = input.float(0.25, "Buy zone width (R)", minval=0.05, maxval=1, step=0.05, group=G_ENTRY)
+bool useWatch = input.bool(true, "Show WATCH CE / WATCH PE", group=G_ENTRY)
+float watchDistATR = input.float(0.50, "Watch distance to liquidity (ATR)", minval=0, step=0.1, group=G_ENTRY)
+bool alertWatch = input.bool(true, "Include watches in alert() messages", group=G_ENTRY)
 
-if rr2 <= rr1
-    runtime.error("T2 fallback R multiple must exceed T1")
-if not timeframe.isintraday
-    runtime.error("Use an intraday chart (1m to 15m recommended)")
+string G_OPT = "6. Option helper"
+float strikeStepIn = input.float(0, "Strike step (0 = auto)", minval=0, group=G_OPT)
+float optDelta = input.float(0.50, "Indicative delta (0 = hide estimate)", minval=0, maxval=1, step=0.05, group=G_OPT)
+string ceSymIn = input.symbol("", "CE contract (optional)", group=G_OPT)
+string peSymIn = input.symbol("", "PE contract (optional)", group=G_OPT)
 
-// ----------------------------- TYPES ---------------------------------
-type Level
-    float  price
+string G_SESS = "7. Session"
+string entrySess = input.session("0930-1445", "New setup session", group=G_SESS)
+bool useEod = input.bool(true, "Close active setups at end of day", group=G_SESS)
+int eodHour = input.int(15, "EOD hour", minval=0, maxval=23, group=G_SESS)
+int eodMinute = input.int(15, "EOD minute", minval=0, maxval=59, group=G_SESS)
+int orMinutes = input.int(15, "Opening range duration (minutes)", minval=1, group=G_SESS)
+
+string G_DISP = "8. Display"
+bool showLevels = input.bool(true, "Show day/week/opening range levels", group=G_DISP)
+bool showVwap = input.bool(true, "Show VWAP when chart is VWAP source", group=G_DISP)
+bool showLiq = input.bool(true, "Show swing liquidity", group=G_DISP)
+bool showTags = input.bool(true, "Show BOS/CHOCH/sweep tags", group=G_DISP)
+bool showZones = input.bool(true, "Show supply/demand zones", group=G_DISP)
+bool showRoadmap = input.bool(true, "Show nearby roadmap", group=G_DISP)
+bool showSkipped = input.bool(false, "Mark skipped setups", group=G_DISP)
+bool showDash = input.bool(true, "Show dashboard", group=G_DISP)
+float roundStepIn = input.float(0, "Round level step (0 = auto)", minval=0, group=G_DISP)
+
+//=============================================================================
+// 2. TYPES AND CONSTANTS
+//=============================================================================
+
+color BULL = color.rgb(0, 160, 90)
+color BEAR = color.rgb(210, 55, 65)
+color ENTRY = color.rgb(40, 120, 230)
+color TARGET2 = color.rgb(150, 210, 40)
+color TARGET3 = color.rgb(0, 190, 200)
+color WATCH = color.orange
+color PANEL = color.rgb(28, 32, 43)
+
+type Liquidity
+    float price
     string name
-    bool   isHigh
-    bool   trig
-    bool   major
-    int    born
-    bool   swept    = false
-    bool   broken   = false
-    bool   voided   = false
-    bool   retested = false
-    int    evBar
-    int    pierceBar
-    float  pierceExt
-    line   ln
-    label  lb
+    int side
+    bool major
+    bool daily
+    bool swept
+    bool broken
+    int pierceBar
+    float extreme
+    line ln
+    label lb
 
 type Zone
+    int dir
     float top
-    float bot
-    bool  isDemand
-    int   born
-    int   tests     = 0
-    int   lastTouch = -100
-    bool  dead      = false
-    box   bx
-
-type Cand
-    int    pts  = 0
-    float  ext  = na
-    string kind = ""
-    int    typ  = 0
+    float bottom
+    int born
+    bool active
+    box bx
 
 type Setup
-    int    id
-    int    dir
+    int id
+    int dir
     string kind
-    int    score
-    int    typ
-    int    bucket
-    int    dayT
-    int    sigBar
-    int    entryBar
-    int    entryTime
-    float  ref
-    float  entry
-    float  sl
-    float  curSl
-    float  t1
-    float  t2
-    float  risk
-    int    status = 0
-    bool   t1Hit  = false
-    float  resR   = 0.0
-    int    exitBar
-    float  exitPx
-    string reason = ""
-    line   lnE
-    line   lnS
-    line   lnT1
-    line   lnT2
-    label  lbSig
-    label  lbE
-    label  lbS
-    label  lbT1
-    label  lbT2
-    array<label> marks
+    int score
+    int entryBar
+    float entry
+    float stop
+    float initialStop
+    float risk
+    float t1
+    float t2
+    float t3
+    float strike
+    float optionEntry
+    float optionExit
+    float bookedFraction
+    float realizedR
+    bool active
+    bool t1Hit
+    bool t2Hit
+    bool zoneOpen
+    int zoneEndBar
+    float zoneHigh
+    float zoneLow
+    string status
+    line entryLine
+    line stopLine
+    line t1Line
+    line t2Line
+    line t3Line
+    label info
+    label entryLabel
+    label stopLabel
+    label t1Label
+    label t2Label
+    label t3Label
+    box buyBox
+    box stopBox
+    box targetBox
 
-// ------------------------------ STATE --------------------------------
-var array<Level>  levels     = array.new<Level>()
-var array<Zone>   zones      = array.new<Zone>()
-var array<Setup>  setups     = array.new<Setup>()
-var array<label>  structLbls = array.new<label>()
-var array<float>  sR = array.new<float>()
-var array<int>    sT = array.new<int>()
-var array<int>    sD = array.new<int>()
-var array<int>    sB = array.new<int>()
-var array<int>    sY = array.new<int>()
+//=============================================================================
+// 3. HELPERS
+//=============================================================================
 
-var float swH = na
-var float swL = na
-var int   trend = 0
-var int   idCtr = 0
-var int   dailyCount = 0
-var int   consecStops = 0
-var int   lastSigL = -1000
-var int   lastSigS = -1000
-var string gateState = ""
-var string lastRej = ""
-var int    lastRejBar = -1000
-var label  rLb1 = na
-var label  rLb2 = na
-var label  sLb1 = na
-var label  sLb2 = na
+f_px(float x) =>
+    na(x) ? "—" : str.tostring(x, format.mintick)
 
-// ----------------------------- HELPERS -------------------------------
-f_hhmm(int t) =>
-    hour(t, tz) * 100 + minute(t, tz)
-
-f_fmt(float p) =>
-    na(p) ? "—" : str.tostring(p, format.mintick)
-
-f_dirTxt(int d) =>
+f_side(int d) =>
     d == 1 ? "BUY CE" : "BUY PE"
 
-f_stTxt(int st) =>
-    st == 0 ? "PENDING" : st == 1 ? "OPEN" : st == 2 ? "T1 HIT" : st == 3 ? "T2 HIT" : st == 4 ? "STOPPED OUT" : st == 5 ? "BE EXIT" : st == 6 ? "EOD EXIT" : st == 7 ? "TIME EXIT" : "SKIPPED"
+f_optSide(int d) =>
+    d == 1 ? "CE" : "PE"
 
-f_bucket(int hhmm) =>
-    hhmm < 1030 ? 0 : hhmm < 1300 ? 1 : 2
+f_nearest(float price, int direction, bool majorOnly, array<Liquidity> arr) =>
+    float best = na
+    string bestName = ""
+    for lv in arr
+        bool alive = lv.daily or (not lv.swept and not lv.broken)
+        bool eligible = alive and (not majorOnly or lv.major)
+        if eligible
+            if direction == 1 and lv.price > price and (na(best) or lv.price < best)
+                best := lv.price
+                bestName := lv.name
+            if direction == -1 and lv.price < price and (na(best) or lv.price > best)
+                best := lv.price
+                bestName := lv.name
+    [best, bestName]
 
-f_levCol(string nm, bool hi) =>
-    nm == "PDC" ? color.gray : (nm == "ORH" or nm == "ORL") ? color.purple : hi ? color.new(color.red, 10) : color.new(color.green, 10)
+f_addTag(int x1, int x2, float y, string txt, color c, bool above, array<label> labels, array<line> lines) =>
+    if showTags and not na(y)
+        line ln = line.new(x1, y, x2, y, color=color.new(c, 35), style=line.style_dashed)
+        label lb = label.new(x2, y, txt, style=above ? label.style_label_down : label.style_label_up,
+             color=color.new(c, 10), textcolor=color.white, size=size.tiny)
+        array.push(lines, ln)
+        array.push(labels, lb)
+        if array.size(labels) > 45
+            label.delete(array.shift(labels))
+            line.delete(array.shift(lines))
 
-f_addLevel(string nm, float p, bool hi, bool trig, bool major, bool uniq, int x0) =>
-    if not na(p)
-        if uniq
-            for lv in levels
-                if lv.name == nm and not lv.voided and not lv.swept and not lv.broken
-                    lv.voided := true
-        color c = f_levCol(nm, hi)
-        line ln = line.new(x0, p, bar_index, p, color = c, style = line.style_dashed, width = 1)
-        label lb = label.new(bar_index, p, nm + " " + f_fmt(p), style = label.style_none, textcolor = c, size = size.small)
-        array.push(levels, Level.new(price = p, name = nm, isHigh = hi, trig = trig, major = major, born = bar_index, ln = ln, lb = lb))
+f_addLiquidity(float price, string name, int side, bool major, bool daily, int startBar,
+     array<Liquidity> arr) =>
+    if not na(price)
+        bool merged = false
+        float tolerance = nz(ta.atr(14), 0) * eqTolATR
+        if not daily
+            for lv in arr
+                if not lv.daily and lv.side == side and not lv.swept and not lv.broken and math.abs(lv.price - price) <= tolerance
+                    lv.price := (lv.price + price) / 2
+                    lv.name := side == 1 ? "EQH" : "EQL"
+                    lv.major := true
+                    if not na(lv.ln)
+                        line.set_y1(lv.ln, lv.price)
+                        line.set_y2(lv.ln, lv.price)
+                    if not na(lv.lb)
+                        label.set_y(lv.lb, lv.price)
+                        label.set_text(lv.lb, lv.name)
+                    merged := true
+                    break
+        if not merged
+            line ln = na
+            label lb = na
+            if showLiq and not daily
+                color c = side == 1 ? BEAR : BULL
+                ln := line.new(startBar, price, bar_index + 1, price, extend=extend.right,
+                     color=color.new(c, 45), style=line.style_dotted)
+                lb := label.new(startBar, price, name, style=side == 1 ? label.style_label_down : label.style_label_up,
+                     color=color.new(c, 100), textcolor=c, size=size.tiny)
+            array.push(arr, Liquidity.new(price, name, side, major, daily, false, false, na, na, ln, lb))
+            if not daily
+                int count = 0
+                for lv in arr
+                    if not lv.daily and lv.side == side
+                        count += 1
+                while count > maxSwings
+                    bool removed = false
+                    for i = 0 to array.size(arr) - 1
+                        Liquidity old = array.get(arr, i)
+                        if not old.daily and old.side == side
+                            if not na(old.ln)
+                                line.delete(old.ln)
+                            if not na(old.lb)
+                                label.delete(old.lb)
+                            array.remove(arr, i)
+                            removed := true
+                            break
+                    if not removed
+                        break
+                    count -= 1
 
-f_addSwing(float p, bool hi, int x0, float a) =>
-    bool merged = false
-    for lv in levels
-        if not merged and lv.isHigh == hi and (lv.name == "BSL" or lv.name == "SSL" or lv.name == "EQH" or lv.name == "EQL") and not lv.voided and not lv.swept and not lv.broken and math.abs(lv.price - p) <= eqTol * a
-            lv.name := hi ? "EQH" : "EQL"
-            lv.major := true
-            lv.price := hi ? math.max(lv.price, p) : math.min(lv.price, p)
-            line.set_y1(lv.ln, lv.price)
-            line.set_y2(lv.ln, lv.price)
-            label.set_y(lv.lb, lv.price)
-            label.set_text(lv.lb, lv.name + " " + f_fmt(lv.price))
-            merged := true
-    if not merged
-        f_addLevel(hi ? "BSL" : "SSL", p, hi, true, false, false, x0)
+f_zoneHit(int direction, array<Zone> arr) =>
+    bool hit = false
+    for z in arr
+        if z.active and z.dir == direction and z.born < bar_index
+            if direction == 1 and low <= z.top and close >= z.bottom
+                hit := true
+            if direction == -1 and high >= z.bottom and close <= z.top
+                hit := true
+    hit
 
-// 0 = nothing, 1 = swept (pierced then closed back within N bars), 2 = broken (closed through)
-f_levelEvent(Level lv, float a) =>
-    int ev = 0
-    if lv.trig and not lv.swept and not lv.broken and not lv.voided and a > 0
-        float sg   = lv.isHigh ? 1.0 : -1.0
-        float ext  = lv.isHigh ? high : low
-        float bExt = sg * (ext - lv.price)
-        float bCls = sg * (close - lv.price)
-        if bCls >= bosBuf * a
-            lv.broken := true
-            lv.evBar := bar_index
-            ev := 2
-        else
-            if bExt > sweepBuf * a
-                if na(lv.pierceBar)
-                    lv.pierceBar := bar_index
-                    lv.pierceExt := ext
-                else
-                    lv.pierceExt := lv.isHigh ? math.max(lv.pierceExt, ext) : math.min(lv.pierceExt, ext)
-            if not na(lv.pierceBar)
-                if bCls < 0
-                    if bar_index - lv.pierceBar <= reclaimBars
-                        lv.swept := true
-                        lv.evBar := bar_index
-                        ev := 1
-                    else
-                        lv.voided := true
-                else if bar_index - lv.pierceBar >= reclaimBars
-                    lv.broken := true
-                    lv.evBar := bar_index
-                    ev := 2
-        if ev == 1 or ev == 2
-            line.set_x2(lv.ln, bar_index)
-            line.set_style(lv.ln, line.style_dotted)
-            label.set_x(lv.lb, bar_index)
-            label.set_text(lv.lb, lv.name + " " + f_fmt(lv.price) + (ev == 1 ? " swept" : " broken"))
-    ev
+f_addZone(int direction, float zHigh, float zLow, array<Zone> arr) =>
+    if showZones and not na(zHigh) and not na(zLow) and zHigh > zLow
+        color c = direction == 1 ? BULL : BEAR
+        box bx = box.new(bar_index, zHigh, bar_index + 1, zLow, extend=extend.right,
+             border_color=color.new(c, 55), bgcolor=color.new(c, 90),
+             text=direction == 1 ? "DEMAND" : "SUPPLY",
+             text_color=color.new(c, 10), text_size=size.tiny)
+        array.push(arr, Zone.new(direction, zHigh, zLow, bar_index, true, bx))
+        if array.size(arr) > 8
+            Zone old = array.shift(arr)
+            box.delete(old.bx)
 
-f_cleanLevels() =>
-    int i = array.size(levels) - 1
-    while i >= 0
-        Level lv = array.get(levels, i)
-        bool kill = lv.voided or (lv.swept and bar_index - lv.evBar > 5) or (lv.broken and bar_index - lv.evBar > retestBars + 2)
-        if kill
-            line.delete(lv.ln)
-            label.delete(lv.lb)
-            array.remove(levels, i)
-        i -= 1
-    while array.size(levels) > maxLevels
-        Level o = array.shift(levels)
-        line.delete(o.ln)
-        label.delete(o.lb)
+f_deleteSetupDrawings(Setup s) =>
+    if not na(s.entryLine)
+        line.delete(s.entryLine)
+    if not na(s.stopLine)
+        line.delete(s.stopLine)
+    if not na(s.t1Line)
+        line.delete(s.t1Line)
+    if not na(s.t2Line)
+        line.delete(s.t2Line)
+    if not na(s.t3Line)
+        line.delete(s.t3Line)
+    if not na(s.info)
+        label.delete(s.info)
+    if not na(s.entryLabel)
+        label.delete(s.entryLabel)
+    if not na(s.stopLabel)
+        label.delete(s.stopLabel)
+    if not na(s.t1Label)
+        label.delete(s.t1Label)
+    if not na(s.t2Label)
+        label.delete(s.t2Label)
+    if not na(s.t3Label)
+        label.delete(s.t3Label)
+    if not na(s.buyBox)
+        box.delete(s.buyBox)
+    if not na(s.stopBox)
+        box.delete(s.stopBox)
+    if not na(s.targetBox)
+        box.delete(s.targetBox)
 
-f_addZone(bool dem) =>
-    int idx = 0
-    for i = 1 to 10
-        if idx == 0 and (dem ? close[i] < open[i] : close[i] > open[i])
-            idx := i
-    if idx > 0
-        float tp = high[idx]
-        float bt = low[idx]
-        bool dup = false
-        for z in zones
-            if not z.dead and z.isDemand == dem and tp >= z.bot and bt <= z.top
-                dup := true
-        if not dup
-            color bc = dem ? color.green : color.red
-            box bx = box.new(bar_index - idx, tp, bar_index + 1, bt, border_color = bc, bgcolor = color.new(bc, 85), extend = extend.right, text = dem ? "DEMAND" : "SUPPLY", text_color = bc, text_size = size.small, text_halign = text.align_left)
-            array.push(zones, Zone.new(top = tp, bot = bt, isDemand = dem, born = bar_index, bx = bx))
-            if array.size(zones) > maxZones
-                Zone o = array.shift(zones)
-                box.delete(o.bx)
+f_setupResult(Setup s, float exitPrice, float exitFraction) =>
+    float r = s.risk > 0 ? s.dir * (exitPrice - s.entry) / s.risk : 0
+    s.realizedR += r * exitFraction
+    s.bookedFraction += exitFraction
 
-f_inZone(int dir, float p, float a) =>
-    bool r = false
-    for z in zones
-        if not z.dead and z.isDemand == (dir == 1) and p >= z.bot - zonePad * a and p <= z.top + zonePad * a
-            r := true
-    r
-
-// nearest unresolved level / opposing zone strictly beyond ref (and beyond `beyond` if given)
-f_nearest(int dir, float ref, bool onlyMajor, float beyond) =>
-    float bestP = na
-    string bestN = ""
-    float lo = na(beyond) ? ref : (dir == 1 ? math.max(ref, beyond) : math.min(ref, beyond))
-    for lv in levels
-        if not lv.voided and not lv.swept and not lv.broken and (not onlyMajor or lv.major)
-            float d = dir * (lv.price - lo)
-            if d > 0 and (na(bestP) or d < dir * (bestP - lo))
-                bestP := lv.price
-                bestN := lv.name
-    for z in zones
-        if not z.dead and ((dir == 1 and not z.isDemand) or (dir == -1 and z.isDemand))
-            float edge = dir == 1 ? z.bot : z.top
-            float dz = dir * (edge - lo)
-            if dz > 0 and (na(bestP) or dz < dir * (bestP - lo))
-                bestP := edge
-                bestN := z.isDemand ? "DEMAND" : "SUPPLY"
-    [bestP, bestN]
-
-f_offer(Cand c, int pts, float ext, string kind, int typ) =>
-    if pts > c.pts
-        c.pts := pts
-        c.ext := ext
-        c.kind := kind
-        c.typ := typ
-
-f_structLabel(string txt, float y, bool up) =>
-    label lb = label.new(bar_index, y, txt, style = up ? label.style_label_down : label.style_label_up, color = up ? color.green : color.red, textcolor = color.white, size = size.tiny)
-    array.push(structLbls, lb)
-    if array.size(structLbls) > 40
-        label.delete(array.shift(structLbls))
-
-// ------------------- per-bar series (safe on every tick) -------------
-inSess    = not na(time(timeframe.period, sessIn, tz))
-sessStart = inSess and not inSess[1]
-atr       = ta.atr(atrLen)
-body      = math.abs(close - open)
-rng       = high - low
-isDisp    = rng > 0 and body >= dispAtr * atr and body / rng >= dispRatio
-er        = nz(math.abs(close - close[erLen]) / math.sum(math.abs(close - close[1]), erLen), 1.0)
-rangeRegime = er < erMin
-ph        = ta.pivothigh(high, swLen, swLen)
-pl        = ta.pivotlow(low, swLen, swLen)
-
-// futures: volume + VWAP only
-autoFut = syminfo.ticker == "BANKNIFTY" ? "NSE:BANKNIFTY1!" : syminfo.ticker == "NIFTY" ? "NSE:NIFTY1!" : syminfo.ticker == "SENSEX" ? "BSE:SENSEX1!" : ""
-futSym  = str.length(futIn) > 0 ? futIn : autoFut
-[fT, fH, fL, fC, fV] = request.security(futSym != "" ? futSym : syminfo.tickerid, timeframe.period, [time, high, low, close, volume], ignore_invalid_symbol = true)
-futOk = futSym != "" and not na(fT) and fT == time and not na(fV) and fV > 0
-
-var float cPV = 0.0
-var float cV  = 0.0
-if sessStart
-    cPV := 0.0
-    cV  := 0.0
-if futOk and inSess
-    cPV += (fH + fL + fC) / 3.0 * fV
-    cV  += fV
-vwapF = cV > 0 ? cPV / cV : na
-
-// bias from higher-timeframe structure (previous completed bar, no lookahead leak)
-f_structBias(int len) =>
-    var float sh = na
-    var float sl = na
-    var int   b  = 0
-    float hp = ta.pivothigh(high, len, len)
-    float lp = ta.pivotlow(low, len, len)
-    if not na(hp)
-        sh := hp
-    if not na(lp)
-        sl := lp
-    if not na(sh) and close > sh
-        b := 1
-        sh := na
-    if not na(sl) and close < sl
-        b := -1
-        sl := na
-    b
-htfBias = nz(request.security(syminfo.tickerid, htfTf, f_structBias(htfLen)[1], lookahead = barmerge.lookahead_on))
-
-// previous week (completed) high/low
-[pwH, pwL] = request.security(syminfo.tickerid, "W", [high[1], low[1]], lookahead = barmerge.lookahead_on)
-
-// session tracking
-var float dH = na
-var float dL = na
-var float dC = na
-var float pdH = na
-var float pdL = na
-var float pdC = na
-var float orH = na
-var float orL = na
-var int   orT = na
-var bool  orDone = true
-var int   sessBar = 0
-var float gapA = 0.0
-if sessStart
-    pdH := dH
-    pdL := dL
-    pdC := dC
-    dH := high
-    dL := low
-    orH := high
-    orL := low
-    orT := time
-    orDone := false
-    sessBar := 0
-    gapA := (not na(pdC) and atr > 0) ? (open - pdC) / atr : 0.0
-else if inSess
-    dH := na(dH) ? high : math.max(dH, high)
-    dL := na(dL) ? low : math.min(dL, low)
-    sessBar += 1
-    if not orDone and time < orT + orMin * 60000
-        orH := math.max(orH, high)
-        orL := math.min(orL, low)
-if inSess
-    dC := close
-
-// --------------------------- bar flags -------------------------------
-bool evCE   = false
-bool evPE   = false
-bool evT1   = false
-bool evT2   = false
-bool evStop = false
-bool evBE   = false
-bool evEOD  = false
-bool evTIME = false
-string alertMsg = ""
-
-bool eodNow  = inSess and f_hhmm(time_close) >= eodHHMM
-bool winOk   = inSess and f_hhmm(time_close) >= entryStart and f_hhmm(time_close) < entryEnd
-bool gapHold = math.abs(gapA) >= gapMinAtr and sessBar < gapBlock
-
-// --------------------------- evaluation -------------------------------
-f_eval(Cand c, int dir, float a) =>
-    bool ok = false
-    string why = ""
-    int score = 0
-    float sl = na
-    float t1 = na
-    float t2 = na
-    float rk = na
-    if c.pts > 0 and a > 0
-        float ref = close
-        float raw = dir == 1 ? math.min(c.ext, low) - stopBuf * a : math.max(c.ext, high) + stopBuf * a
-        rk := math.abs(ref - raw)
-        if rk < minRisk * a
-            rk := minRisk * a
-            raw := ref - dir * rk
-        sl := raw
-        bool vw = not na(vwapF) and (dir == 1 ? fC > vwapF : fC < vwapF)
-        score := c.pts + (htfBias == dir ? 2 : 0) + (vw ? 1 : 0) + (trend == dir ? 1 : 0) + ((isDisp and dir * (close - open) > 0) ? 1 : 0) + (f_inZone(dir, c.ext, a) ? 1 : 0)
-        [mP, mN] = f_nearest(dir, ref, true, na)
-        float dMaj = na(mP) ? na : math.abs(mP - ref)
-        t1 := ref + dir * rr1 * rk
-        t2 := ref + dir * rr2 * rk
-        if not na(dMaj) and dMaj > rr1 * rk and dMaj <= maxReach * a
-            float tm = mP - dir * sweepBuf * a
-            if dir * (tm - t1) >= 0.5 * rk
-                t2 := tm
-        if rangeRegime and c.typ != 1
-            why := "CHOP"
-        else if not allowCounter and htfBias == -dir
-            why := "AGAINST BIAS"
-        else if rk > maxRisk * a
-            why := "WIDE STOP"
-        else if not na(dMaj) and dMaj < math.max(rr1 * rk, minRoom * a)
-            why := "NO ROOM"
-        else if score < minScore
-            why := "LOW SCORE"
-        else if bar_index - (dir == 1 ? lastSigL : lastSigS) < cooldown
-            why := "COOLDOWN"
-        else
-            ok := true
-    [ok, why, score, sl, t1, t2, rk]
-
-// ------------------------- setup objects ------------------------------
-f_newSetup(int sid, int dir, string kind, int score, float ref, float sl, float t1, float t2, float rk, int typ, int bkt, int dyt) =>
-    string tag = "#" + str.tostring(sid)
-    color cD = dir == 1 ? color.green : color.red
-    line lE  = line.new(bar_index, ref, bar_index, ref, color = color.blue, style = line.style_dashed, width = 1)
-    line lS  = line.new(bar_index, sl, bar_index, sl, color = color.red, width = 1)
-    line lT1 = line.new(bar_index, t1, bar_index, t1, color = color.green, style = line.style_dotted, width = 1)
-    line lT2 = line.new(bar_index, t2, bar_index, t2, color = color.green, width = 1)
-    label bE  = label.new(bar_index, ref, tag + " ENTRY ~" + f_fmt(ref), style = label.style_none, textcolor = color.blue, size = size.small)
-    label bS  = label.new(bar_index, sl, tag + " SL " + f_fmt(sl), style = label.style_none, textcolor = color.red, size = size.small)
-    label bT1 = label.new(bar_index, t1, tag + " T1 " + f_fmt(t1), style = label.style_none, textcolor = color.green, size = size.small)
-    label bT2 = label.new(bar_index, t2, tag + " T2 " + f_fmt(t2), style = label.style_none, textcolor = color.green, size = size.small)
-    label bG  = label.new(bar_index, dir == 1 ? low : high, f_dirTxt(dir) + " " + tag + "\nS" + str.tostring(score) + " · " + kind, style = dir == 1 ? label.style_label_up : label.style_label_down, color = cD, textcolor = color.white, size = size.small)
-    Setup.new(id = sid, dir = dir, kind = kind, score = score, typ = typ, bucket = bkt, dayT = dyt, sigBar = bar_index, ref = ref, sl = sl, curSl = sl, t1 = t1, t2 = t2, risk = rk, lnE = lE, lnS = lS, lnT1 = lT1, lnT2 = lT2, lbSig = bG, lbE = bE, lbS = bS, lbT1 = bT1, lbT2 = bT2, marks = array.new<label>())
-
-f_delSetup(Setup s) =>
-    line.delete(s.lnE)
-    line.delete(s.lnS)
-    line.delete(s.lnT1)
-    line.delete(s.lnT2)
-    label.delete(s.lbSig)
-    label.delete(s.lbE)
-    label.delete(s.lbS)
-    label.delete(s.lbT1)
-    label.delete(s.lbT2)
-    for m in s.marks
-        label.delete(m)
-
-f_extend(Setup s) =>
-    line.set_x2(s.lnE, bar_index)
-    line.set_x2(s.lnS, bar_index)
-    line.set_x2(s.lnT1, bar_index)
-    line.set_x2(s.lnT2, bar_index)
-    label.set_x(s.lbE, bar_index)
-    label.set_x(s.lbS, bar_index)
-    label.set_x(s.lbT1, bar_index)
-    label.set_x(s.lbT2, bar_index)
-
-f_t1(Setup s) =>
-    s.t1Hit := true
-    s.status := 2
-    s.curSl := s.entry
-    line.set_y1(s.lnS, s.entry)
-    line.set_y2(s.lnS, s.entry)
-    line.set_style(s.lnS, line.style_dotted)
-    label.set_y(s.lbS, s.entry)
-    label.set_text(s.lbS, "#" + str.tostring(s.id) + " SL→BE " + f_fmt(s.entry))
-    label.set_text(s.lbT1, "#" + str.tostring(s.id) + " T1 ✔ " + f_fmt(s.t1))
-    array.push(s.marks, label.new(bar_index, s.t1, "T1 HIT", style = label.style_label_left, color = color.green, textcolor = color.white, size = size.tiny))
-
-f_close(Setup s, int st, float px) =>
-    s.status := st
-    s.exitBar := bar_index
-    s.exitPx := px
-    float rEx = s.risk > 0 ? s.dir * (px - s.entry) / s.risk : 0.0
-    float r1  = s.risk > 0 ? s.dir * (s.t1 - s.entry) / s.risk : 0.0
-    s.resR := s.t1Hit ? partialPct * r1 + (1 - partialPct) * rEx : rEx
-    color col = s.resR > 0 ? color.green : s.resR < 0 ? color.red : color.gray
-    array.push(s.marks, label.new(bar_index, px, f_stTxt(st) + " " + str.tostring(s.resR, "0.0") + "R", style = label.style_label_left, color = col, textcolor = color.white, size = size.tiny))
-    f_extend(s)
-
-// fills at this bar's open, then applies exits with the conservative STOP-FIRST rule
-f_manage(Setup s, bool eodNow, bool newSess) =>
-    if s.status == 0
-        bool bad = newSess or (s.dir == 1 ? (open <= s.sl or open >= s.t1) : (open >= s.sl or open <= s.t1))
-        if bad
-            s.status := 8
-            s.exitBar := bar_index
-            s.reason := newSess ? "NEW SESSION" : "OPEN BEYOND LEVELS"
-            line.delete(s.lnE)
-            line.delete(s.lnS)
-            line.delete(s.lnT1)
-            line.delete(s.lnT2)
-            label.delete(s.lbE)
-            label.delete(s.lbS)
-            label.delete(s.lbT1)
-            label.delete(s.lbT2)
-            label.set_text(s.lbSig, "SKIPPED #" + str.tostring(s.id) + "\n" + s.reason)
-            label.set_color(s.lbSig, color.gray)
-        else
-            s.entry := open
-            s.entryBar := bar_index
-            s.entryTime := time
-            s.risk := math.abs(open - s.sl)
-            s.curSl := s.sl
-            s.status := 1
-            line.set_y1(s.lnE, open)
-            line.set_y2(s.lnE, open)
-            label.set_y(s.lbE, open)
-            label.set_text(s.lbE, "#" + str.tostring(s.id) + " ENTRY " + f_fmt(open))
-    if s.status == 1 or s.status == 2
-        bool L = s.dir == 1
-        bool stopHit = L ? low <= s.curSl : high >= s.curSl
-        bool t1Reach = L ? high >= s.t1 : low <= s.t1
-        bool t2Reach = L ? high >= s.t2 : low <= s.t2
-        if s.status == 1
-            if stopHit
-                f_close(s, 4, s.curSl)
-            else if t2Reach
-                f_t1(s)
-                f_close(s, 3, s.t2)
-            else if t1Reach
-                f_t1(s)
-        else
-            if stopHit
-                f_close(s, 5, s.curSl)
-            else if t2Reach
-                f_close(s, 3, s.t2)
-        if s.status == 1 or s.status == 2
-            if timeStop > 0 and s.status == 1 and bar_index - s.entryBar >= timeStop
-                f_close(s, 7, close)
-            else if eodOn and eodNow
-                f_close(s, 6, close)
-
-f_trim() =>
-    while array.size(setups) > maxSetups
-        int idx = -1
-        for i = 0 to array.size(setups) - 1
-            if idx == -1 and array.get(setups, i).status >= 3
-                idx := i
-        if idx == -1
-            break
-        Setup o = array.get(setups, idx)
-        f_delSetup(o)
-        array.remove(setups, idx)
-
-f_record(Setup s) =>
-    array.push(sR, s.resR)
-    array.push(sT, s.typ)
-    array.push(sD, s.dir)
-    array.push(sB, s.bucket)
-    array.push(sY, s.dayT)
-
-f_line(Setup s, string what, float px) =>
-    "[" + syminfo.ticker + "] " + what + " " + f_dirTxt(s.dir) + " #" + str.tostring(s.id) + " @ " + f_fmt(px) + "\n"
-
-// ============================ MAIN BLOCK =============================
-if barstate.isconfirmed and not na(atr)
-    // ---- session start: reset counters, build reference levels, void gapped levels
-    if sessStart
-        dailyCount := 0
-        consecStops := 0
-        f_addLevel("PDH", pdH, true, true, true, true, bar_index)
-        f_addLevel("PDL", pdL, false, true, true, true, bar_index)
-        f_addLevel("PDC", pdC, true, false, false, true, bar_index)
-        for lv in levels
-            if lv.trig and not lv.swept and not lv.broken and not lv.voided
-                float sg = lv.isHigh ? 1.0 : -1.0
-                if sg * (open - lv.price) > 0
-                    lv.voided := true
-        if not na(swH) and open > swH
-            swH := na
-        if not na(swL) and open < swL
-            swL := na
-    if inSess and not orDone and not na(orT) and time >= orT + orMin * 60000
-        f_addLevel("ORH", orH, true, true, true, true, bar_index)
-        f_addLevel("ORL", orL, false, true, true, true, bar_index)
-        orDone := true
-    if not na(pwH) and (na(pwH[1]) or pwH != pwH[1])
-        f_addLevel("PWH", pwH, true, true, true, true, bar_index)
-        f_addLevel("PWL", pwL, false, true, true, true, bar_index)
-
-    // ---- confirmed swings -> liquidity pool
+f_htfTrend(int len) =>
+    float ph = ta.pivothigh(high, len, len)
+    float pl = ta.pivotlow(low, len, len)
+    var float lastHigh = na
+    var float lastLow = na
+    var int direction = 0
     if not na(ph)
-        swH := ph
-        f_addSwing(ph, true, bar_index - swLen, atr)
+        lastHigh := ph
     if not na(pl)
-        swL := pl
-        f_addSwing(pl, false, bar_index - swLen, atr)
+        lastLow := pl
+    if not na(lastHigh) and close > lastHigh
+        direction := 1
+    else if not na(lastLow) and close < lastLow
+        direction := -1
+    direction
 
-    Cand cL = Cand.new()
-    Cand cS = Cand.new()
+//=============================================================================
+// 4. TIMEFRAME, MARKET DATA AND FILTERS
+//=============================================================================
 
-    // ---- liquidity events: sweeps (trigger) and breaks (remembered for retests)
+if not timeframe.isintraday
+    runtime.error("PAL V4 requires an intraday time-based chart. Any supported minute interval can be used.")
+
+bool confirmed = barstate.isconfirmed
+float atr = ta.atr(atrLen)
+float barRange = high - low
+float body = math.abs(close - open)
+float closePos = barRange > 0 ? (close - low) / barRange : 0.5
+bool bullReject = close > open and closePos >= rejectionPos
+bool bearReject = close < open and closePos <= 1 - rejectionPos
+bool bullDisp = close > open and barRange >= atr * dispRangeATR and body >= barRange * dispBodyPct
+bool bearDisp = close < open and barRange >= atr * dispRangeATR and body >= barRange * dispBodyPct
+
+float erPath = math.sum(math.abs(ta.change(close)), chopLen)
+float erNet = math.abs(close - close[chopLen])
+float efficiency = erPath > 0 ? erNet / erPath : 0
+bool trending = efficiency >= chopLevel
+
+string tickerUpper = str.upper(syminfo.ticker)
+string autoFuture = str.contains(tickerUpper, "BANKNIFTY") ? "NSE:BANKNIFTY1!" :
+     str.contains(tickerUpper, "SENSEX") ? "BSE:BSX1!" :
+     str.contains(tickerUpper, "NIFTY") ? "NSE:NIFTY1!" : ""
+
+string vwapTicker = vwapSymIn != "" ? vwapSymIn :
+     (vwapAutoFut and autoFuture != "" ? autoFuture : syminfo.tickerid)
+
+[vwapClose, sourceVwap] = request.security(vwapTicker, timeframe.period,
+     [close, ta.vwap(hlc3)], ignore_invalid_symbol=true)
+
+bool vwapReady = not na(sourceVwap)
+bool aboveVwap = vwapReady and vwapClose > sourceVwap
+bool belowVwap = vwapReady and vwapClose < sourceVwap
+bool vwapOnChart = vwapTicker == syminfo.tickerid
+
+bool confOn = confSymIn != ""
+[confClose, confEma] = request.security(confOn ? confSymIn : syminfo.tickerid,
+     timeframe.period, [close, ta.ema(close, 20)], ignore_invalid_symbol=true)
+bool confBull = confOn and not na(confClose) and confClose > confEma
+bool confBear = confOn and not na(confClose) and confClose < confEma
+
+int htfTrendRaw = request.security(syminfo.tickerid, htfTf, f_htfTrend(htfPivotLen)[1],
+     lookahead=barmerge.lookahead_on)
+bool htfUsable = not na(timeframe.in_seconds(htfTf)) and not na(timeframe.in_seconds()) and timeframe.in_seconds(htfTf) > timeframe.in_seconds()
+int chartTrend = 0
+
+//=============================================================================
+// 5. DAY, WEEK AND OPENING RANGE
+//=============================================================================
+
+bool newDay = timeframe.change("D")
+bool newWeek = timeframe.change("W")
+var float dayOpen = na
+var float orHigh = na
+var float orLow = na
+var int dayStart = na
+var bool orDone = false
+
+if newDay
+    dayOpen := open
+    orHigh := high
+    orLow := low
+    dayStart := time
+    orDone := false
+else if not orDone
+    orHigh := math.max(nz(orHigh, high), high)
+    orLow := math.min(nz(orLow, low), low)
+
+if confirmed and not orDone and not na(dayStart) and time_close >= dayStart + orMinutes * 60000
+    orDone := true
+
+[pdh, pdl, pdc] = request.security(syminfo.tickerid, "D",
+     [high[1], low[1], close[1]], lookahead=barmerge.lookahead_on)
+[pwh, pwl] = request.security(syminfo.tickerid, "W",
+     [high[1], low[1]], lookahead=barmerge.lookahead_on)
+
+int expiryDay = switch expiryDow
+    "Mon" => dayofweek.monday
+    "Tue" => dayofweek.tuesday
+    "Wed" => dayofweek.wednesday
+    "Thu" => dayofweek.thursday
+    "Fri" => dayofweek.friday
+    => 0
+
+bool skipDay = expiryDay != 0 and dayofweek == expiryDay
+bool inSession = not na(time(timeframe.period, entrySess))
+int endMinute = hour(time_close) * 60 + minute(time_close)
+bool eodNow = useEod and endMinute >= eodHour * 60 + eodMinute
+
+float roundStep = roundStepIn > 0 ? roundStepIn :
+     (str.contains(tickerUpper, "BANK") or str.contains(tickerUpper, "SENSEX") ? 500 : 100)
+float strikeStep = strikeStepIn > 0 ? strikeStepIn :
+     (str.contains(tickerUpper, "BANK") or str.contains(tickerUpper, "SENSEX") ? 100 : 50)
+
+//=============================================================================
+// 6. STRUCTURE AND LIQUIDITY
+//=============================================================================
+
+var array<Liquidity> levels = array.new<Liquidity>()
+var array<Zone> zones = array.new<Zone>()
+var array<Setup> setups = array.new<Setup>()
+var array<label> tagLabels = array.new<label>()
+var array<line> tagLines = array.new<line>()
+var array<label> skipLabels = array.new<label>()
+
+float pivotHigh = ta.pivothigh(high, pivotLen, pivotLen)
+float pivotLow = ta.pivotlow(low, pivotLen, pivotLen)
+var float swingHigh = na
+var float swingLow = na
+var int swingHighBar = na
+var int swingLowBar = na
+var int structureTrend = 0
+
+var float bullRetestLevel = na
+var int bullRetestBar = na
+var float bearRetestLevel = na
+var int bearRetestBar = na
+
+var float lastDownHigh = na
+var float lastDownLow = na
+var int lastDownBar = na
+var float lastUpHigh = na
+var float lastUpLow = na
+var int lastUpBar = na
+
+if newDay
+    // Remove yesterday's intraday liquidity references.
+    for i = array.size(levels) - 1 to 0
+        Liquidity lv = array.get(levels, i)
+        if lv.daily
+            if not na(lv.ln)
+                line.delete(lv.ln)
+            if not na(lv.lb)
+                label.delete(lv.lb)
+            array.remove(levels, i)
+
+    f_addLiquidity(pdh, "PDH", 1, true, true, bar_index, levels)
+    f_addLiquidity(pdl, "PDL", -1, true, true, bar_index, levels)
+    f_addLiquidity(pdc, "PDC", 0, true, true, bar_index, levels)
+    f_addLiquidity(pwh, "PWH", 1, true, true, bar_index, levels)
+    f_addLiquidity(pwl, "PWL", -1, true, true, bar_index, levels)
+    f_addLiquidity(dayOpen, "DAY OPEN", 0, false, true, bar_index, levels)
+
+if confirmed and not na(pivotHigh)
+    swingHigh := pivotHigh
+    swingHighBar := bar_index - pivotLen
+    f_addLiquidity(pivotHigh, "BSL", 1, false, false, swingHighBar, levels)
+
+if confirmed and not na(pivotLow)
+    swingLow := pivotLow
+    swingLowBar := bar_index - pivotLen
+    f_addLiquidity(pivotLow, "SSL", -1, false, false, swingLowBar, levels)
+
+if confirmed and orDone and orDone[1] == false
+    f_addLiquidity(orHigh, "ORH", 1, true, true, bar_index, levels)
+    f_addLiquidity(orLow, "ORL", -1, true, true, bar_index, levels)
+
+bool bullSweepEvent = false
+bool bearSweepEvent = false
+bool bullSweepMajor = false
+bool bearSweepMajor = false
+float bullSweepExtreme = na
+float bearSweepExtreme = na
+string bullSweepName = ""
+string bearSweepName = ""
+int bullSweepFrom = na
+int bearSweepFrom = na
+
+if confirmed
     for lv in levels
-        int ev = f_levelEvent(lv, atr)
-        if ev == 1
-            int bp = 3 + (lv.major ? 1 : 0)
-            if lv.isHigh
-                f_offer(cS, bp, lv.pierceExt, "SWEEP " + lv.name, 1)
-            else
-                f_offer(cL, bp, lv.pierceExt, "SWEEP " + lv.name, 1)
+        if not lv.daily and not lv.swept and not lv.broken
+            if lv.side == 1
+                if high > lv.price
+                    lv.extreme := na(lv.pierceBar) ? high : math.max(lv.extreme, high)
+                    if na(lv.pierceBar)
+                        lv.pierceBar := bar_index
+                if not na(lv.pierceBar)
+                    if close < lv.price
+                        lv.swept := true
+                        bullSweepEvent := true
+                        bullSweepMajor := bullSweepMajor or lv.major
+                        bullSweepExtreme := na(bullSweepExtreme) ? lv.extreme : math.min(bullSweepExtreme, lv.extreme)
+                        bullSweepName := lv.name
+                        bullSweepFrom := na(bullSweepFrom) ? lv.pierceBar : math.min(bullSweepFrom, lv.pierceBar)
+                        if not na(lv.ln)
+                            line.set_extend(lv.ln, extend.none)
+                            line.set_x2(lv.ln, bar_index)
+                    else if bar_index - lv.pierceBar > sweepMaxBars
+                        lv.broken := true
+                        if not na(lv.ln)
+                            line.set_extend(lv.ln, extend.none)
+                            line.set_x2(lv.ln, bar_index)
+            else if lv.side == -1
+                if low < lv.price
+                    lv.extreme := na(lv.pierceBar) ? low : math.min(lv.extreme, low)
+                    if na(lv.pierceBar)
+                        lv.pierceBar := bar_index
+                if not na(lv.pierceBar)
+                    if close > lv.price
+                        lv.swept := true
+                        bearSweepEvent := true
+                        bearSweepMajor := bearSweepMajor or lv.major
+                        bearSweepExtreme := na(bearSweepExtreme) ? lv.extreme : math.max(bearSweepExtreme, lv.extreme)
+                        bearSweepName := lv.name
+                        bearSweepFrom := na(bearSweepFrom) ? lv.pierceBar : math.min(bearSweepFrom, lv.pierceBar)
+                        if not na(lv.ln)
+                            line.set_extend(lv.ln, extend.none)
+                            line.set_x2(lv.ln, bar_index)
+                    else if bar_index - lv.pierceBar > sweepMaxBars
+                        lv.broken := true
+                        if not na(lv.ln)
+                            line.set_extend(lv.ln, extend.none)
+                            line.set_x2(lv.ln, bar_index)
 
-    // ---- retest of a recently broken level
-    for lv in levels
-        if lv.broken and lv.trig and not lv.retested and not na(lv.evBar) and bar_index > lv.evBar and bar_index - lv.evBar <= retestBars
-            int rp = 2 + (lv.major ? 1 : 0)
-            if lv.isHigh
-                if low <= lv.price + zonePad * atr
-                    lv.retested := true
-                    if close > lv.price and close > open
-                        f_offer(cL, rp, low, "RETEST " + lv.name, 2)
-            else
-                if high >= lv.price - zonePad * atr
-                    lv.retested := true
-                    if close < lv.price and close < open
-                        f_offer(cS, rp, high, "RETEST " + lv.name, 2)
+// Structure breaks.
+bool bullBreakEvent = false
+bool bearBreakEvent = false
+bool bullChoch = false
+bool bearChoch = false
 
-    // ---- structure: BOS / CHOCH, zones from displacement breaks
-    bool bosUp = false
-    bool bosDn = false
-    bool chUp  = false
-    bool chDn  = false
-    if not na(swH) and close > swH + bosBuf * atr
-        if trend == -1
-            chUp := true
+if confirmed and not na(swingHigh) and close > swingHigh
+    bullBreakEvent := true
+    bullChoch := structureTrend == -1
+    f_addTag(swingHighBar, bar_index, swingHigh, bullChoch ? "CHOCH ↑" : "BOS ↑", BULL, true, tagLabels, tagLines)
+    structureTrend := 1
+    bullRetestLevel := swingHigh
+    bullRetestBar := bar_index
+    bearRetestLevel := na
+    swingHigh := na
+    if bullDisp
+        f_addZone(1, nz(lastDownHigh, low), nz(lastDownLow, low), zones)
+
+if confirmed and not na(swingLow) and close < swingLow
+    bearBreakEvent := true
+    bearChoch := structureTrend == 1
+    f_addTag(swingLowBar, bar_index, swingLow, bearChoch ? "CHOCH ↓" : "BOS ↓", BEAR, false, tagLabels, tagLines)
+    structureTrend := -1
+    bearRetestLevel := swingLow
+    bearRetestBar := bar_index
+    bullRetestLevel := na
+    swingLow := na
+    if bearDisp
+        f_addZone(-1, nz(lastUpHigh, high), nz(lastUpLow, high), zones)
+
+if close < open
+    lastDownHigh := high
+    lastDownLow := low
+    lastDownBar := bar_index
+else if close > open
+    lastUpHigh := high
+    lastUpLow := low
+    lastUpBar := bar_index
+
+for z in zones
+    if z.active
+        bool invalid = z.dir == 1 ? close < z.bottom : close > z.top
+        if invalid
+            z.active := false
+            box.set_extend(z.bx, extend.none)
+            box.set_right(z.bx, bar_index)
+            box.set_bgcolor(z.bx, color.new(color.gray, 92))
+
+bool bullRetestEvent = false
+bool bearRetestEvent = false
+float retestTolerance = atr * retestTolATR
+
+if confirmed and not na(bullRetestLevel) and bar_index > bullRetestBar
+    if bar_index - bullRetestBar > retestBars or close < bullRetestLevel - retestTolerance
+        bullRetestLevel := na
+    else if low <= bullRetestLevel + retestTolerance and close > bullRetestLevel and bullReject
+        bullRetestEvent := true
+        bullRetestLevel := na
+
+if confirmed and not na(bearRetestLevel) and bar_index > bearRetestBar
+    if bar_index - bearRetestBar > retestBars or close > bearRetestLevel + retestTolerance
+        bearRetestLevel := na
+    else if high >= bearRetestLevel - retestTolerance and close < bearRetestLevel and bearReject
+        bearRetestEvent := true
+        bearRetestLevel := na
+
+chartTrend := structureTrend
+int biasTrend = useHtf and htfUsable ? htfTrendRaw : chartTrend
+
+//=============================================================================
+// 7. SETUP COUNTERS AND STATISTICS
+//=============================================================================
+
+var int setupCounter = 0
+var int dayCount = 0
+var int lossStreak = 0
+var int closedCount = 0
+var int winningCount = 0
+var float totalR = 0
+var int lastBullBar = na
+var int lastBearBar = na
+
+var array<int> typeCount = array.new_int(3, 0)
+var array<float> typeR = array.new_float(3, 0)
+var array<int> timeCount = array.new_int(3, 0)
+var array<float> timeR = array.new_float(3, 0)
+
+if newDay
+    dayCount := 0
+    lossStreak := 0
+
+bool bullAtRisk = false
+bool bearAtRisk = false
+for s in setups
+    if s.active and not s.t1Hit
+        if s.dir == 1
+            bullAtRisk := true
         else
-            bosUp := true
-        f_structLabel(chUp ? "CHOCH" : "BOS", swH, true)
-        trend := 1
-        swH := na
-    if not na(swL) and close < swL - bosBuf * atr
-        if trend == 1
-            chDn := true
-        else
-            bosDn := true
-        f_structLabel(chDn ? "CHOCH" : "BOS", swL, false)
-        trend := -1
-        swL := na
-    if (bosUp or chUp) and isDisp and close > open
-        f_addZone(true)
-        f_offer(cL, 2, math.min(low, low[1]), (chUp ? "CHOCH" : "BOS") + " DISP", 4)
-    if (bosDn or chDn) and isDisp and close < open
-        f_addZone(false)
-        f_offer(cS, 2, math.max(high, high[1]), (chDn ? "CHOCH" : "BOS") + " DISP", 4)
+            bearAtRisk := true
 
-    // ---- zones: invalidate, or look for a rejection
-    for z in zones
-        if not z.dead
-            if z.isDemand
-                if close < z.bot - zonePad * atr
-                    z.dead := true
-                else if bar_index > z.born + 1 and low <= z.top and bar_index - z.lastTouch > 2
-                    z.tests += 1
-                    z.lastTouch := bar_index
-                    if z.tests <= 2 and close > open and close > z.bot
-                        f_offer(cL, 2, low, "ZONE DEMAND", 3)
-            else
-                if close > z.top + zonePad * atr
-                    z.dead := true
-                else if bar_index > z.born + 1 and high >= z.bot and bar_index - z.lastTouch > 2
-                    z.tests += 1
-                    z.lastTouch := bar_index
-                    if z.tests <= 2 and close < open and close < z.top
-                        f_offer(cS, 2, high, "ZONE SUPPLY", 3)
-    int zi = array.size(zones) - 1
-    while zi >= 0
-        Zone zz = array.get(zones, zi)
-        if zz.dead
-            box.delete(zz.bx)
-            array.remove(zones, zi)
-        zi -= 1
+//=============================================================================
+// 8. SETUP SCORING AND CREATION
+//=============================================================================
 
-    // ---- manage existing setups BEFORE creating a new one (fills use this bar's open)
+float previousLow = low[1]
+float previousHigh = high[1]
+
+f_score(int direction, bool isSweep, bool majorSweep) =>
+    bool biasOK = biasTrend == direction
+    bool trendOK = structureTrend == direction
+    bool vwapOK = direction == 1 ? aboveVwap : belowVwap
+    bool confOK = direction == 1 ? confBull : confBear
+    bool zoneOK = f_zoneHit(direction, zones)
+    int score = (biasOK ? 2 : 0) + (trendOK ? 1 : 0) +
+         (vwapOK ? 1 : 0) + (isSweep ? (majorSweep ? 2 : 1) : 0) +
+         ((direction == 1 ? bullDisp : bearDisp) ? 1 : 0) +
+         (zoneOK ? 1 : 0) + (confOK ? 1 : 0)
+    score
+
+f_makeSetup(int id, int direction, string kind, int score, float rawStop,
+     int waitFrom, array<Liquidity> arr) =>
+    float entryPrice = close
+    float structuralStop = direction == 1 ? rawStop - atr * stopBufATR : rawStop + atr * stopBufATR
+    float minimumRisk = atr * minRiskATR
+    float actualStop = direction == 1 ? math.min(structuralStop, entryPrice - minimumRisk) :
+         math.max(structuralStop, entryPrice + minimumRisk)
+    float risk = math.abs(entryPrice - actualStop)
+    float target1 = entryPrice + direction * risk * t1RR
+    float target2 = entryPrice + direction * risk * math.max(t2RRIn, t1RR + 0.5)
+    float target3 = entryPrice + direction * risk * math.max(t3RRIn, t2RRIn + 0.5)
+    float targetBuffer = atr * targetBufferATR
+
+    [nextLevel, nextName] = f_nearest(entryPrice + direction * risk * (t1RR + 0.5), direction, true, arr)
+    if useLevelTargets and not na(nextLevel)
+        float levelTarget = nextLevel - direction * targetBuffer
+        float levelRR = direction * (levelTarget - entryPrice) / risk
+        if levelRR > t1RR + 0.5 and levelRR <= t2MaxRR
+            target2 := levelTarget
+
+    [nextLevel3, nextName3] = f_nearest(target2 + direction * risk * 0.25, direction, true, arr)
+    if useLevelTargets and not na(nextLevel3)
+        float levelTarget3 = nextLevel3 - direction * targetBuffer
+        float levelRR3 = direction * (levelTarget3 - entryPrice) / risk
+        if levelRR3 > direction * (target2 - entryPrice) / risk + 0.5 and levelRR3 <= t3MaxRR
+            target3 := levelTarget3
+
+    float strike = math.round(entryPrice / strikeStep) * strikeStep
+    float optionPrice = na
+    if direction == 1 and ceSymIn != ""
+        optionPrice := request.security(ceSymIn, timeframe.period, close, ignore_invalid_symbol=true)
+    if direction == -1 and peSymIn != ""
+        optionPrice := request.security(peSymIn, timeframe.period, close, ignore_invalid_symbol=true)
+
+    int endBar = bar_index + entryBars
+    float band = risk * chaseR
+    float zoneTop = direction == 1 ? entryPrice + band : entryPrice
+    float zoneBottom = direction == 1 ? entryPrice : entryPrice - band
+    color sideColor = direction == 1 ? BULL : BEAR
+
+    line entryLn = line.new(bar_index, entryPrice, bar_index + 1, entryPrice, extend=extend.right, color=ENTRY, width=2)
+    line stopLn = line.new(bar_index, actualStop, bar_index + 1, actualStop, extend=extend.right, color=BEAR, width=2)
+    line t1Ln = line.new(bar_index, target1, bar_index + 1, target1, extend=extend.right, color=BULL, style=line.style_dashed)
+    line t2Ln = line.new(bar_index, target2, bar_index + 1, target2, extend=extend.right, color=TARGET2, width=2)
+    line t3Ln = useT3 ? line.new(bar_index, target3, bar_index + 1, target3, extend=extend.right, color=TARGET3, width=2) : na
+
+    label infoLabel = label.new(bar_index, direction == 1 ? low : high,
+         f_side(direction) + " #" + str.tostring(id) + "\n" + kind +
+         " | Score " + str.tostring(score) + "\nEntry " + f_px(entryPrice) +
+         "\nSL " + f_px(actualStop) + "\nT1 " + f_px(target1) +
+         "\nT2 " + f_px(target2) + (useT3 ? "\nT3 " + f_px(target3) : "") +
+         "\nATM " + str.tostring(strike, format.mintick),
+         style=direction == 1 ? label.style_label_up : label.style_label_down,
+         color=sideColor, textcolor=color.white, size=size.small)
+
+    label entryLabel = label.new(bar_index + 2, entryPrice, "ENTRY " + f_px(entryPrice), style=label.style_label_left, color=ENTRY, textcolor=color.white, size=size.tiny)
+    label stopLabel = label.new(bar_index + 2, actualStop, "SL " + f_px(actualStop), style=label.style_label_left, color=BEAR, textcolor=color.white, size=size.tiny)
+    label t1Label = label.new(bar_index + 2, target1, "T1 " + f_px(target1), style=label.style_label_left, color=BULL, textcolor=color.white, size=size.tiny)
+    label t2Label = label.new(bar_index + 2, target2, "T2 " + f_px(target2), style=label.style_label_left, color=TARGET2, textcolor=color.black, size=size.tiny)
+    label t3Label = useT3 ? label.new(bar_index + 2, target3, "T3 " + f_px(target3), style=label.style_label_left, color=TARGET3, textcolor=color.black, size=size.tiny) : na
+
+    box buyBx = na
+    box stopBx = na
+    box targetBx = na
+    if showBox
+        buyBx := box.new(bar_index, zoneTop, endBar, zoneBottom, border_color=color.new(sideColor, 25),
+             bgcolor=color.new(sideColor, 88), text="BUY ZONE", text_color=sideColor, text_size=size.tiny)
+        stopBx := box.new(bar_index, math.max(entryPrice, actualStop), endBar, math.min(entryPrice, actualStop),
+             border_color=color.new(BEAR, 75), bgcolor=color.new(BEAR, 92), text="STOP", text_color=BEAR, text_size=size.tiny)
+        targetBx := box.new(bar_index, math.max(entryPrice, target2), endBar, math.min(entryPrice, target2),
+             border_color=color.new(BULL, 75), bgcolor=color.new(BULL, 94), text="TARGETS", text_color=BULL, text_size=size.tiny)
+
+    Setup.new(id, direction, kind, score, bar_index, entryPrice, actualStop, actualStop, risk,
+         target1, target2, useT3 ? target3 : na, strike, optionPrice, na, 0, 0,
+         true, false, false, true, endBar, zoneTop, zoneBottom, "OPEN",
+         entryLn, stopLn, t1Ln, t2Ln, t3Ln, infoLabel, entryLabel, stopLabel,
+         t1Label, t2Label, t3Label, buyBx, stopBx, targetBx)
+
+f_reason(int direction, bool isSweep, int score, float rawStop, array<Liquidity> arr) =>
+    string reason = ""
+    float entryPrice = close
+    float stopPrice = direction == 1 ? rawStop - atr * stopBufATR : rawStop + atr * stopBufATR
+    float risk = math.abs(entryPrice - stopPrice)
+    [nextLevel, nextName] = f_nearest(entryPrice, direction, true, arr)
+    bool vwapSide = direction == 1 ? aboveVwap : belowVwap
+    bool cooldownOK = direction == 1 ? (na(lastBullBar) or bar_index - lastBullBar > cooldownBars) :
+         (na(lastBearBar) or bar_index - lastBearBar > cooldownBars)
+    bool atRisk = direction == 1 ? bullAtRisk : bearAtRisk
+    if na(atr) or na(rawStop)
+        reason := "No valid ATR/stop"
+    else if not inSession or eodNow
+        reason := "Outside entry session"
+    else if skipDay
+        reason := "Weekday filter"
+    else if maxPerDay > 0 and dayCount >= maxPerDay
+        reason := "Daily setup cap"
+    else if lossLock > 0 and lossStreak >= lossLock
+        reason := "Loss pause"
+    else if noAddAtRisk and atRisk
+        reason := "Existing setup before T1"
+    else if useHtf and htfUsable and biasTrend != direction
+        reason := "Against HTF bias"
+    else if useChop and not trending and not isSweep
+        reason := "Range: sweeps only"
+    else if needVwap and vwapReady and not vwapSide and not isSweep
+        reason := "Wrong VWAP side"
+    else if (direction == 1 and stopPrice >= entryPrice) or (direction == -1 and stopPrice <= entryPrice)
+        reason := "Invalid stop side"
+    else if risk > atr * maxRiskATR
+        reason := "Stop too wide"
+    else if score < math.max(0, minScore - (vwapReady ? 0 : 1))
+        reason := "Score " + str.tostring(score) + " below minimum"
+    else if minRoomR > 0 and not na(nextLevel) and direction * (nextLevel - entryPrice) / risk < minRoomR
+        reason := "Insufficient room to " + nextName
+    else if minT1Points > 0 and risk * t1RR < minT1Points
+        reason := "T1 distance too small"
+    else if not cooldownOK
+        reason := "Same-side cooldown"
+    reason
+
+//=============================================================================
+// 9. SIGNAL SELECTION
+//=============================================================================
+
+bool bullSignal = false
+bool bearSignal = false
+bool eventT1 = false
+bool eventT2 = false
+bool eventT3 = false
+bool eventStop = false
+bool eventExit = false
+bool eventWatchCE = false
+bool eventWatchPE = false
+string alertText = ""
+
+string bullKind = ""
+float bullStopRaw = na
+bool bullIsSweep = false
+bool bullMajor = false
+int bullWaitFrom = na
+
+string bearKind = ""
+float bearStopRaw = na
+bool bearIsSweep = false
+bool bearMajor = false
+int bearWaitFrom = na
+
+if confirmed
+    if useSweep and bullSweepEvent and bullReject
+        bullKind := "SWEEP " + bullSweepName
+        bullStopRaw := bullSweepExtreme
+        bullIsSweep := true
+        bullMajor := bullSweepMajor
+        bullWaitFrom := bullSweepFrom
+    else if useRetest and bullRetestEvent
+        bullKind := "RETEST"
+        bullStopRaw := math.min(low, nz(previousLow, low))
+        bullIsSweep := false
+        bullWaitFrom := bar_index
+    else if useBreak and bullBreakEvent and bullDisp
+        bullKind := bullChoch ? "CHOCH" : "BOS"
+        bullStopRaw := math.min(low, nz(previousLow, low))
+        bullWaitFrom := bar_index
+
+    if useSweep and bearSweepEvent and bearReject
+        bearKind := "SWEEP " + bearSweepName
+        bearStopRaw := bearSweepExtreme
+        bearIsSweep := true
+        bearMajor := bearSweepMajor
+        bearWaitFrom := bearSweepFrom
+    else if useRetest and bearRetestEvent
+        bearKind := "RETEST"
+        bearStopRaw := math.max(high, nz(previousHigh, high))
+        bearWaitFrom := bar_index
+    else if useBreak and bearBreakEvent and bearDisp
+        bearKind := bearChoch ? "CHOCH" : "BOS"
+        bearStopRaw := math.max(high, nz(previousHigh, high))
+        bearWaitFrom := bar_index
+
+// If both directions trigger on the same completed candle, treat it as an
+// ambiguous expansion bar and do not publish either directional entry.
+bool conflictingSignals = bullKind != "" and bearKind != ""
+if conflictingSignals
+    bullKind := ""
+    bearKind := ""
+
+if confirmed and bullKind != ""
+    int scoreBull = f_score(1, bullIsSweep, bullMajor)
+    string reasonBull = f_reason(1, bullIsSweep, scoreBull, bullStopRaw, levels)
+    if reasonBull == ""
+        setupCounter += 1
+        dayCount += 1
+        lastBullBar := bar_index
+        bullSignal := true
+        Setup newBull = f_makeSetup(setupCounter, 1, bullKind, scoreBull, bullStopRaw, bullWaitFrom, levels)
+        array.push(setups, newBull)
+        alertText += f_side(1) + " #" + str.tostring(setupCounter) + " " + bullKind +
+             "\nEntry " + f_px(newBull.entry) + " SL " + f_px(newBull.stop) +
+             " T1 " + f_px(newBull.t1) + " T2 " + f_px(newBull.t2) + "\n"
+    else if showSkipped
+        label skipLb = label.new(bar_index, low, "SKIP CE\n" + reasonBull, style=label.style_label_up,
+             color=color.new(color.gray, 30), textcolor=color.white, size=size.tiny)
+        array.push(skipLabels, skipLb)
+
+if confirmed and bearKind != ""
+    int scoreBear = f_score(-1, bearIsSweep, bearMajor)
+    string reasonBear = f_reason(-1, bearIsSweep, scoreBear, bearStopRaw, levels)
+    if reasonBear == ""
+        setupCounter += 1
+        dayCount += 1
+        lastBearBar := bar_index
+        bearSignal := true
+        Setup newBear = f_makeSetup(setupCounter, -1, bearKind, scoreBear, bearStopRaw, bearWaitFrom, levels)
+        array.push(setups, newBear)
+        alertText += f_side(-1) + " #" + str.tostring(setupCounter) + " " + bearKind +
+             "\nEntry " + f_px(newBear.entry) + " SL " + f_px(newBear.stop) +
+             " T1 " + f_px(newBear.t1) + " T2 " + f_px(newBear.t2) + "\n"
+    else if showSkipped
+        label skipLb = label.new(bar_index, high, "SKIP PE\n" + reasonBear, style=label.style_label_down,
+             color=color.new(color.gray, 30), textcolor=color.white, size=size.tiny)
+        array.push(skipLabels, skipLb)
+
+while array.size(skipLabels) > 20
+    label.delete(array.shift(skipLabels))
+
+//=============================================================================
+// 10. SETUP LIFECYCLE: PARTIAL EXITS, STOPS, TIME AND EOD
+//=============================================================================
+
+float fracT1 = bookT1Pct / 100
+float fracT2 = useT3 ? math.min(bookT2Pct / 100, 1 - fracT1) : 1 - fracT1
+
+if confirmed
     for s in setups
-        if s.status <= 2
-            int before = s.status
-            bool t1b = s.t1Hit
-            if before >= 1 and eodOn and sessStart
-                f_close(s, 6, open)
+        if s.active and bar_index > s.entryBar
+            bool stopHit = s.dir == 1 ? low <= s.stop : high >= s.stop
+            bool t1HitNow = s.dir == 1 ? high >= s.t1 : low <= s.t1
+            bool t2HitNow = s.dir == 1 ? high >= s.t2 : low <= s.t2
+            bool t3HitNow = not na(s.t3) and (s.dir == 1 ? high >= s.t3 : low <= s.t3)
+            string exitReason = ""
+            float exitPrice = na
+            float exitFraction = 0
+
+            // Conservative ordering: if stop and target are touched in the same
+            // candle, stop is assumed to have happened first.
+            if stopHit
+                bool gapThroughStop = s.dir == 1 ? open < s.stop : open > s.stop
+                exitPrice := gapThroughStop ? open : s.stop
+                exitFraction := 1 - s.bookedFraction
+                exitReason := s.t2Hit ? "T2 THEN STOP" : s.t1Hit ? "T1 THEN STOP" : "STOP"
+                eventStop := true
             else
-                f_manage(s, eodNow, sessStart)
-            if before == 0 and s.status == 8
-                dailyCount := math.max(0, dailyCount - 1)
-                alertMsg += "[" + syminfo.ticker + "] SKIPPED #" + str.tostring(s.id) + " (" + s.reason + ")\n"
-            else if before == 0
-                alertMsg += f_line(s, "FILLED (next-bar open)", s.entry)
-            if not t1b and s.t1Hit
-                evT1 := true
-                consecStops := 0
-                alertMsg += f_line(s, "T1 HIT, SL moved to entry", s.t1)
-            if s.status >= 3 and s.status <= 7
-                f_record(s)
-                if s.status == 3
-                    evT2 := true
-                    consecStops := 0
-                    alertMsg += f_line(s, "T2 HIT", s.t2)
-                else if s.status == 4
-                    evStop := true
-                    consecStops += 1
-                    alertMsg += f_line(s, "STOPPED OUT", s.exitPx)
-                else if s.status == 5
-                    evBE := true
-                    alertMsg += f_line(s, "BREAKEVEN EXIT after T1", s.exitPx)
-                else if s.status == 6
-                    evEOD := true
-                    alertMsg += f_line(s, "END-OF-DAY EXIT", s.exitPx)
-                else
-                    evTIME := true
-                    alertMsg += f_line(s, "TIME EXIT", s.exitPx)
-            else if s.status <= 2
-                f_extend(s)
+                if t1HitNow and not s.t1Hit
+                    s.t1Hit := true
+                    f_setupResult(s, s.t1, fracT1)
+                    eventT1 := true
+                    if beAfterT1
+                        s.stop := s.entry
+                        line.set_y1(s.stopLine, s.stop)
+                        line.set_y2(s.stopLine, s.stop)
+                        label.set_y(s.stopLabel, s.stop)
+                        label.set_text(s.stopLabel, "SL → BE " + f_px(s.stop))
+                    s.status := "T1 HIT"
 
-    // ---- extend live level lines
-    for lv in levels
-        if not lv.swept and not lv.broken and not lv.voided
-            line.set_x2(lv.ln, bar_index)
-            label.set_x(lv.lb, bar_index)
+                if t2HitNow and not s.t2Hit and s.t1Hit
+                    s.t2Hit := true
+                    f_setupResult(s, s.t2, fracT2)
+                    eventT2 := true
+                    if trailAfterT2
+                        s.stop := s.t1
+                        line.set_y1(s.stopLine, s.stop)
+                        line.set_y2(s.stopLine, s.stop)
+                        label.set_y(s.stopLabel, s.stop)
+                        label.set_text(s.stopLabel, "SL → T1 " + f_px(s.stop))
+                    s.status := "T2 HIT"
 
-    // ---- gates (priority order is fixed and documented)
-    string gate = ""
-    if not futOk
-        gate := "FUTURES DATA UNAVAILABLE"
-    else if not winOk
-        gate := "WRONG SESSION"
-    else if gapHold
-        gate := "GAP SETTLING"
-    else if consecStops >= pauseN
-        gate := "TWO STOP-OUTS"
-    else if dailyCount >= maxDaily
-        gate := "DAILY LIMIT"
-    gateState := gate
+                if t3HitNow and s.t2Hit
+                    exitPrice := s.t3
+                    exitFraction := 1 - s.bookedFraction
+                    exitReason := "T3 HIT"
+                    eventT3 := true
 
-    // ---- candidate evaluation and conflict rule
-    if gate == "" and (cL.pts > 0 or cS.pts > 0)
-        [okL, whyL, scL, slL, t1L, t2L, rkL] = f_eval(cL, 1, atr)
-        [okS, whyS, scS, slS, t1S, t2S, rkS] = f_eval(cS, -1, atr)
-        int pick = 0
-        string rej = ""
-        if okL and okS
-            if scL > scS
-                pick := 1
-            else if scS > scL
-                pick := -1
-            else if htfBias != 0
-                pick := htfBias
-            else
-                rej := "CONFLICT"
-        else if okL
-            pick := 1
-        else if okS
-            pick := -1
-        else
-            rej := (cL.pts >= cS.pts and cL.pts > 0) ? whyL : whyS
-        if pick != 0
-            idCtr += 1
-            Cand cc = pick == 1 ? cL : cS
-            int sc = pick == 1 ? scL : scS
-            float slx = pick == 1 ? slL : slS
-            float t1x = pick == 1 ? t1L : t1S
-            float t2x = pick == 1 ? t2L : t2S
-            float rkx = pick == 1 ? rkL : rkS
-            int dyt = math.abs(gapA) >= gapMinAtr ? 2 : (rangeRegime ? 1 : 0)
-            Setup ns = f_newSetup(idCtr, pick, cc.kind, sc, close, slx, t1x, t2x, rkx, cc.typ, f_bucket(f_hhmm(time)), dyt)
-            array.push(setups, ns)
-            dailyCount += 1
-            if pick == 1
-                lastSigL := bar_index
-                evCE := true
-            else
-                lastSigS := bar_index
-                evPE := true
-            alertMsg += "[" + syminfo.ticker + "] SIGNAL " + f_dirTxt(pick) + " #" + str.tostring(idCtr) + " [" + cc.kind + ", score " + str.tostring(sc) + "] confirmed at bar close. ASSUMED ENTRY = NEXT BAR OPEN (ref close " + f_fmt(close) + ") SL " + f_fmt(slx) + " T1 " + f_fmt(t1x) + " T2 " + f_fmt(t2x) + "\n"
-        else if rej != ""
-            lastRej := rej
-            lastRejBar := bar_index
+                if exitReason == "" and timeStopBars > 0 and not s.t1Hit and bar_index - s.entryBar >= timeStopBars
+                    exitPrice := close
+                    exitFraction := 1 - s.bookedFraction
+                    exitReason := "TIME EXIT"
+                    eventExit := true
 
-    f_cleanLevels()
-    f_trim()
+                if exitReason == "" and eodNow
+                    exitPrice := close
+                    exitFraction := 1 - s.bookedFraction
+                    exitReason := "EOD EXIT"
+                    eventExit := true
 
-// ============================ DASHBOARD ==============================
-var table dash = table.new(position.top_right, 2, 10, border_width = 1, frame_width = 1, frame_color = color.new(color.gray, 40), border_color = color.new(color.gray, 60))
-f_cell(int row, string k, string v, color vc) =>
-    table.cell(dash, 0, row, k, text_color = color.gray, text_size = size.small, text_halign = text.align_left, bgcolor = color.new(color.gray, 85))
-    table.cell(dash, 1, row, v, text_color = vc, text_size = size.small, text_halign = text.align_left, bgcolor = color.new(color.gray, 85))
+            if exitReason != ""
+                f_setupResult(s, exitPrice, exitFraction)
+                s.active := false
+                s.status := exitReason
+                s.optionExit := s.dir == 1 ? na : na
+                s.zoneOpen := false
+                closedCount += 1
+                totalR += s.realizedR
+                if s.realizedR > 0
+                    winningCount += 1
+                    lossStreak := 0
+                else if s.realizedR < 0
+                    lossStreak += 1
+
+                int typeIndex = str.contains(s.kind, "SWEEP") ? 0 : s.kind == "RETEST" ? 1 : 2
+                array.set(typeCount, typeIndex, array.get(typeCount, typeIndex) + 1)
+                array.set(typeR, typeIndex, array.get(typeR, typeIndex) + s.realizedR)
+                int slotIndex = hour(time) < 11 ? 0 : hour(time) < 13 ? 1 : 2
+                array.set(timeCount, slotIndex, array.get(timeCount, slotIndex) + 1)
+                array.set(timeR, slotIndex, array.get(timeR, slotIndex) + s.realizedR)
+
+                line.set_extend(s.entryLine, extend.none)
+                line.set_extend(s.stopLine, extend.none)
+                line.set_extend(s.t1Line, extend.none)
+                line.set_extend(s.t2Line, extend.none)
+                if not na(s.t3Line)
+                    line.set_extend(s.t3Line, extend.none)
+                line.set_x2(s.entryLine, bar_index)
+                line.set_x2(s.stopLine, bar_index)
+                line.set_x2(s.t1Line, bar_index)
+                line.set_x2(s.t2Line, bar_index)
+                if not na(s.t3Line)
+                    line.set_x2(s.t3Line, bar_index)
+                label.new(bar_index, exitPrice, exitReason + " #" + str.tostring(s.id) +
+                     "\n" + str.tostring(s.realizedR, "#.##") + "R",
+                     style=label.style_label_left,
+                     color=s.realizedR >= 0 ? BULL : BEAR, textcolor=color.white, size=size.tiny)
+                alertText += f_side(s.dir) + " #" + str.tostring(s.id) + " " + exitReason +
+                     " at " + f_px(exitPrice) + " | " + str.tostring(s.realizedR, "#.##") + "R\n"
+
+            // Buy-zone validity and anti-chase logic.
+            if s.zoneOpen
+                bool ranAway = s.dir == 1 ? close > s.entry + s.risk * chaseR : close < s.entry - s.risk * chaseR
+                if ranAway or bar_index >= s.zoneEndBar or s.t1Hit
+                    s.zoneOpen := false
+                    if not na(s.buyBox)
+                        box.set_right(s.buyBox, bar_index)
+                        box.set_bgcolor(s.buyBox, color.new(color.gray, 93))
+                    label.new(bar_index, s.dir == 1 ? high : low,
+                         ranAway ? "DO NOT CHASE" : "BUY ZONE EXPIRED",
+                         style=s.dir == 1 ? label.style_label_down : label.style_label_up,
+                         color=color.new(color.gray, 15), textcolor=color.white, size=size.tiny)
+
+            label.set_x(s.entryLabel, bar_index + 2)
+            label.set_x(s.stopLabel, bar_index + 2)
+            label.set_x(s.t1Label, bar_index + 2)
+            label.set_x(s.t2Label, bar_index + 2)
+            if not na(s.t3Label)
+                label.set_x(s.t3Label, bar_index + 2)
+
+//=============================================================================
+// 11. EARLY WATCH SIGNALS
+//=============================================================================
+
+float nearestAbove = na
+float nearestBelow = na
+string nearestAboveName = ""
+string nearestBelowName = ""
+
+[nearestAboveResult, nearestAboveResultName] = f_nearest(close, 1, true, levels)
+[nearestBelowResult, nearestBelowResultName] = f_nearest(close, -1, true, levels)
+
+nearestAbove := nearestAboveResult
+nearestAboveName := nearestAboveResultName
+nearestBelow := nearestBelowResult
+nearestBelowName := nearestBelowResultName
+
+bool canWatch = useWatch and inSession and not eodNow and not skipDay and
+     (maxPerDay == 0 or dayCount < maxPerDay) and (lossLock == 0 or lossStreak < lossLock)
+
+bool watchCE = canWatch and not bullSignal and not (useHtf and htfUsable and biasTrend == -1) and
+     not (noAddAtRisk and bullAtRisk) and not na(nearestBelow) and
+     close - nearestBelow <= watchDistATR * atr
+
+bool watchPE = canWatch and not bearSignal and not (useHtf and htfUsable and biasTrend == 1) and
+     not (noAddAtRisk and bearAtRisk) and not na(nearestAbove) and
+     nearestAbove - close <= watchDistATR * atr
+
+if confirmed and watchCE
+    label.new(bar_index, low, "WATCH CE\nNear " + nearestBelowName + "\n" + f_px(nearestBelow) +
+         "\nNot a signal", style=label.style_label_up, color=WATCH, textcolor=color.black, size=size.tiny)
+    eventWatchCE := true
+    if alertWatch
+        alertText += "WATCH CE (not a signal): near " + nearestBelowName + " " + f_px(nearestBelow) + "\n"
+
+if confirmed and watchPE
+    label.new(bar_index, high, "WATCH PE\nNear " + nearestAboveName + "\n" + f_px(nearestAbove) +
+         "\nNot a signal", style=label.style_label_down, color=WATCH, textcolor=color.black, size=size.tiny)
+    eventWatchPE := true
+    if alertWatch
+        alertText += "WATCH PE (not a signal): near " + nearestAboveName + " " + f_px(nearestAbove) + "\n"
+
+//=============================================================================
+// 12. CHART PLOTS
+//=============================================================================
+
+plot(showLevels ? pdh : na, "PDH", color=color.new(color.orange, 15), style=plot.style_linebr)
+plot(showLevels ? pdl : na, "PDL", color=color.new(color.orange, 15), style=plot.style_linebr)
+plot(showLevels ? pdc : na, "PDC", color=color.new(color.gray, 35), style=plot.style_linebr)
+plot(showLevels ? pwh : na, "PWH", color=color.new(color.fuchsia, 25), style=plot.style_linebr)
+plot(showLevels ? pwl : na, "PWL", color=color.new(color.fuchsia, 25), style=plot.style_linebr)
+plot(showLevels ? dayOpen : na, "Day open", color=color.new(color.gray, 20), style=plot.style_linebr)
+plot(showLevels and orDone ? orHigh : na, "ORH", color=color.new(color.teal, 10), style=plot.style_linebr)
+plot(showLevels and orDone ? orLow : na, "ORL", color=color.new(color.teal, 10), style=plot.style_linebr)
+plot(showVwap and vwapOnChart ? sourceVwap : na, "VWAP", color=color.purple, linewidth=2)
+
+plotshape(bullSignal, title="BUY CE", style=shape.labelup, location=location.belowbar,
+     color=BULL, text="BUY CE", textcolor=color.white, size=size.small)
+plotshape(bearSignal, title="BUY PE", style=shape.labeldown, location=location.abovebar,
+     color=BEAR, text="BUY PE", textcolor=color.white, size=size.small)
+
+//=============================================================================
+// 13. ROADMAP AND DASHBOARD
+//=============================================================================
+
+var array<line> roadmapLines = array.new<line>()
+var array<label> roadmapLabels = array.new<label>()
+var table dash = table.new(position.top_right, 2, 15, bgcolor=PANEL,
+     frame_color=color.gray, frame_width=1, border_color=color.new(color.gray, 70))
+
+f_cell(int col, int row, string txt, color txtColor) =>
+    table.cell(dash, col, row, txt, text_color=txtColor,
+         text_size=size.small, text_halign=text.align_left, bgcolor=PANEL)
 
 if barstate.islast
-    [r1p, r1n] = f_nearest(1, close, false, na)
-    [r2p, r2n] = f_nearest(1, close, false, r1p)
-    [s1p, s1n] = f_nearest(-1, close, false, na)
-    [s2p, s2n] = f_nearest(-1, close, false, s1p)
-    if showRoad
-        label.delete(rLb1)
-        label.delete(rLb2)
-        label.delete(sLb1)
-        label.delete(sLb2)
-        if not na(r1p)
-            rLb1 := label.new(bar_index + 1, r1p, "▲ R1 " + r1n + " " + f_fmt(r1p), style = label.style_label_left, color = color.new(color.red, 30), textcolor = color.white, size = size.small)
-        if not na(r2p)
-            rLb2 := label.new(bar_index + 1, r2p, "▲ R2 " + r2n + " " + f_fmt(r2p), style = label.style_label_left, color = color.new(color.red, 60), textcolor = color.white, size = size.small)
-        if not na(s1p)
-            sLb1 := label.new(bar_index + 1, s1p, "▼ S1 " + s1n + " " + f_fmt(s1p), style = label.style_label_left, color = color.new(color.green, 30), textcolor = color.white, size = size.small)
-        if not na(s2p)
-            sLb2 := label.new(bar_index + 1, s2p, "▼ S2 " + s2n + " " + f_fmt(s2p), style = label.style_label_left, color = color.new(color.green, 60), textcolor = color.white, size = size.small)
+    for ln in roadmapLines
+        line.delete(ln)
+    for lb in roadmapLabels
+        label.delete(lb)
+    array.clear(roadmapLines)
+    array.clear(roadmapLabels)
+
+    if showRoadmap
+        float upRound = math.ceil(close / roundStep) * roundStep
+        float downRound = math.floor(close / roundStep) * roundStep
+        [upLevel, upName] = f_nearest(close, 1, false, levels)
+        [downLevel, downName] = f_nearest(close, -1, false, levels)
+        [upMajor, upMajorName] = f_nearest(close, 1, true, levels)
+        [downMajor, downMajorName] = f_nearest(close, -1, true, levels)
+
+        if na(upLevel) or upRound < upLevel
+            upLevel := upRound
+            upName := "ROUND"
+        if na(downLevel) or downRound > downLevel
+            downLevel := downRound
+            downName := "ROUND"
+
+        if not na(upLevel)
+            line ln = line.new(bar_index, upLevel, bar_index + 6, upLevel, color=color.orange, width=2)
+            label lb = label.new(bar_index + 6, upLevel, "ABOVE " + upName + " " + f_px(upLevel),
+                 style=label.style_label_left, color=color.new(color.orange, 100), textcolor=color.orange, size=size.tiny)
+            array.push(roadmapLines, ln)
+            array.push(roadmapLabels, lb)
+        if not na(upMajor) and upMajor != upLevel
+            line ln = line.new(bar_index, upMajor, bar_index + 6, upMajor, color=color.new(color.orange, 25))
+            label lb = label.new(bar_index + 6, upMajor, "MAJOR " + upMajorName + " " + f_px(upMajor),
+                 style=label.style_label_left, color=color.new(color.orange, 100), textcolor=color.orange, size=size.tiny)
+            array.push(roadmapLines, ln)
+            array.push(roadmapLabels, lb)
+        if not na(downLevel)
+            line ln = line.new(bar_index, downLevel, bar_index + 6, downLevel, color=color.aqua, width=2)
+            label lb = label.new(bar_index + 6, downLevel, "BELOW " + downName + " " + f_px(downLevel),
+                 style=label.style_label_left, color=color.new(color.aqua, 100), textcolor=color.aqua, size=size.tiny)
+            array.push(roadmapLines, ln)
+            array.push(roadmapLabels, lb)
+        if not na(downMajor) and downMajor != downLevel
+            line ln = line.new(bar_index, downMajor, bar_index + 6, downMajor, color=color.new(color.aqua, 25))
+            label lb = label.new(bar_index + 6, downMajor, "MAJOR " + downMajorName + " " + f_px(downMajor),
+                 style=label.style_label_left, color=color.new(color.aqua, 100), textcolor=color.aqua, size=size.tiny)
+            array.push(roadmapLines, ln)
+            array.push(roadmapLabels, lb)
+
     if showDash
-        Setup ls = na
+        string biasText = biasTrend == 1 ? "BULLISH" : biasTrend == -1 ? "BEARISH" : "NEUTRAL"
+        if useHtf and not htfUsable
+            biasText += " (CHART)"
+        color biasColor = biasTrend == 1 ? BULL : biasTrend == -1 ? BEAR : color.silver
+        string stateText = not inSession or eodNow ? "OUTSIDE SESSION" :
+             skipDay ? "WEEKDAY FILTER" :
+             maxPerDay > 0 and dayCount >= maxPerDay ? "DAILY CAP" :
+             lossLock > 0 and lossStreak >= lossLock ? "LOSS PAUSE" :
+             useChop and not trending ? "RANGE: SWEEPS ONLY" : "READY"
+        color stateColor = stateText == "READY" ? BULL : color.orange
+
+        string latestSide = "NO SETUP"
+        string latestStatus = "—"
+        string latestEntry = "—"
+        string latestTargets = "—"
+        string latestZone = "—"
+        string latestOption = "—"
+        string watchText = watchCE ? "WATCH CE" : watchPE ? "WATCH PE" : "—"
+
         if array.size(setups) > 0
-            ls := array.get(setups, array.size(setups) - 1)
-        string stTxt = "READY"
-        color stCol = color.green
-        if gateState != ""
-            stTxt := "NO TRADE — " + gateState
-            stCol := color.red
-        else if bar_index - lastRejBar <= 2
-            stTxt := "NO TRADE — " + lastRej
-            stCol := color.orange
-        string bTxt = (htfBias == 1 ? "BULLISH" : htfBias == -1 ? "BEARISH" : "NEUTRAL") + (rangeRegime ? " · RANGE" : "")
-        string lTxt = "—"
-        if not na(ls)
-            lTxt := f_dirTxt(ls.dir) + " #" + str.tostring(ls.id) + " · " + f_stTxt(ls.status) + " · S" + str.tostring(ls.score)
-        bool live = not na(ls) and ls.status != 8
-        f_cell(0, "State", stTxt, stCol)
-        f_cell(1, "Bias (" + htfTf + "m)", bTxt, htfBias == 1 ? color.green : htfBias == -1 ? color.red : color.gray)
-        f_cell(2, "Latest", lTxt, na(ls) ? color.gray : (ls.dir == 1 ? color.green : color.red))
-        f_cell(3, "Entry", live ? (ls.status == 0 ? "~" + f_fmt(ls.ref) : f_fmt(ls.entry)) : "—", color.blue)
-        f_cell(4, "Stop", live ? f_fmt(ls.curSl) : "—", color.red)
-        f_cell(5, "Target 1", live ? f_fmt(ls.t1) + (ls.t1Hit ? " ✔" : "") : "—", color.green)
-        f_cell(6, "Target 2", live ? f_fmt(ls.t2) : "—", color.green)
-        f_cell(7, "Support ▼", na(s1p) ? "—" : s1n + " " + f_fmt(s1p), color.green)
-        f_cell(8, "Resist ▲", na(r1p) ? "—" : r1n + " " + f_fmt(r1p), color.red)
-        f_cell(9, "Futures", (futSym == "" ? "none" : futSym) + (futOk ? " ✔ VWAP " + f_fmt(vwapF) : " ✖"), futOk ? color.gray : color.red)
+            Setup lastSetup = array.get(setups, array.size(setups) - 1)
+            latestSide := f_side(lastSetup.dir) + " #" + str.tostring(lastSetup.id)
+            latestStatus := lastSetup.status + " | " + lastSetup.kind + " | Score " + str.tostring(lastSetup.score)
+            latestEntry := f_px(lastSetup.entry) + " / " + f_px(lastSetup.initialStop) + " | Trail " + f_px(lastSetup.stop)
+            latestTargets := f_px(lastSetup.t1) + " / " + f_px(lastSetup.t2) +
+                 (na(lastSetup.t3) ? "" : " / " + f_px(lastSetup.t3))
+            latestZone := lastSetup.zoneOpen ? "OPEN" : "CLOSED - DO NOT CHASE"
+            latestOption := "ATM " + str.tostring(lastSetup.strike, format.mintick) + " " + f_optSide(lastSetup.dir)
+            if not na(lastSetup.optionEntry)
+                latestOption += " | Contract " + str.tostring(lastSetup.optionEntry, "#.##")
+            else if optDelta > 0
+                latestOption += " | Est. Δ premium move " + str.tostring(lastSetup.risk * optDelta, "#.##")
 
-// ============================== ALERTS ===============================
-// One alert() per bar carrying every event (signal, fill, T1, T2, stop, BE, time, EOD).
-// Create ONE alert: condition = this indicator, "Any alert() function call".
-if alertMsg != ""
-    alert(alertMsg, alert.freq_once_per_bar_close)
+        string typeStats = "SW " + str.tostring(array.get(typeCount, 0)) + "/" +
+             str.tostring(array.get(typeR, 0), "#.##") + "R  RT " +
+             str.tostring(array.get(typeCount, 1)) + "/" + str.tostring(array.get(typeR, 1), "#.##") +
+             "R  BOS " + str.tostring(array.get(typeCount, 2)) + "/" + str.tostring(array.get(typeR, 2), "#.##") + "R"
+        string timeStats = "AM " + str.tostring(array.get(timeCount, 0)) + "/" +
+             str.tostring(array.get(timeR, 0), "#.##") + "R  MID " +
+             str.tostring(array.get(timeCount, 1)) + "/" + str.tostring(array.get(timeR, 1), "#.##") +
+             "R  PM " + str.tostring(array.get(timeCount, 2)) + "/" + str.tostring(array.get(timeR, 2), "#.##") + "R"
 
-// Alternative separate conditions
-alertcondition(evCE,   "BUY CE signal",  "BUY CE signal confirmed on {{ticker}} — assumed entry next bar open")
-alertcondition(evPE,   "BUY PE signal",  "BUY PE signal confirmed on {{ticker}} — assumed entry next bar open")
-alertcondition(evT1,   "T1 HIT",         "T1 HIT on {{ticker}} — stop moved to entry")
-alertcondition(evT2,   "T2 HIT",         "T2 HIT on {{ticker}}")
-alertcondition(evStop, "STOPPED OUT",    "STOPPED OUT on {{ticker}}")
-alertcondition(evBE,   "BE EXIT",        "Breakeven exit after T1 on {{ticker}}")
-alertcondition(evTIME, "TIME EXIT",      "Time-stop exit on {{ticker}}")
-alertcondition(evEOD,  "EOD EXIT",       "End-of-day exit on {{ticker}}")
+        f_cell(0, 0, "PAL V4", color.white)
+        f_cell(1, 0, syminfo.ticker + " | " + timeframe.period, color.white)
+        f_cell(0, 1, "Bias", color.silver)
+        f_cell(1, 1, biasText, biasColor)
+        f_cell(0, 2, "Market state", color.silver)
+        f_cell(1, 2, stateText, stateColor)
+        f_cell(0, 3, "VWAP", color.silver)
+        f_cell(1, 3, vwapReady ? (aboveVwap ? "ABOVE" : belowVwap ? "BELOW" : "AT VWAP") : "NO VOLUME", color.silver)
+        f_cell(0, 4, "Watch", color.silver)
+        f_cell(1, 4, watchText, WATCH)
+        f_cell(0, 5, "Latest setup", color.silver)
+        f_cell(1, 5, latestSide, color.white)
+        f_cell(0, 6, "Status", color.silver)
+        f_cell(1, 6, latestStatus, color.white)
+        f_cell(0, 7, "Entry / Init SL / Trail", color.silver)
+        f_cell(1, 7, latestEntry, color.white)
+        f_cell(0, 8, "T1 / T2 / T3", color.silver)
+        f_cell(1, 8, latestTargets, color.white)
+        f_cell(0, 9, "Buy zone", color.silver)
+        f_cell(1, 9, latestZone, latestZone == "OPEN" ? BULL : color.orange)
+        f_cell(0, 10, "Option helper", color.silver)
+        f_cell(1, 10, latestOption, color.white)
+        f_cell(0, 11, "Roadmap", color.silver)
+        f_cell(1, 11, "↑ " + f_px(nearestAbove) + " | ↓ " + f_px(nearestBelow), color.white)
+        f_cell(0, 12, "Closed / wins", color.silver)
+        f_cell(1, 12, str.tostring(closedCount) + " / " + str.tostring(winningCount) +
+             " | Net " + str.tostring(totalR, "#.##") + "R", color.white)
+        f_cell(0, 13, "Setup stats", color.silver)
+        f_cell(1, 13, typeStats, color.white)
+        f_cell(0, 14, "Time stats", color.silver)
+        f_cell(1, 14, timeStats, color.white)
+
+//=============================================================================
+// 14. OBJECT CLEANUP
+//=============================================================================
+
+while array.size(setups) > maxSetups
+    int removeIndex = -1
+    for i = 0 to array.size(setups) - 1
+        Setup candidate = array.get(setups, i)
+        if not candidate.active
+            removeIndex := i
+            break
+    if removeIndex == -1
+        break
+    Setup old = array.remove(setups, removeIndex)
+    f_deleteSetupDrawings(old)
+
+//=============================================================================
+// 15. ALERTS
+//=============================================================================
+
+alertcondition(bullSignal, title="BUY CE setup", message="PAL V4 confirmed BUY CE setup on {{ticker}} at {{close}}")
+alertcondition(bearSignal, title="BUY PE setup", message="PAL V4 confirmed BUY PE setup on {{ticker}} at {{close}}")
+alertcondition(eventWatchCE, title="WATCH CE", message="PAL V4 WATCH CE: early warning only, not a trade signal.")
+alertcondition(eventWatchPE, title="WATCH PE", message="PAL V4 WATCH PE: early warning only, not a trade signal.")
+alertcondition(eventT1, title="Target 1 hit", message="PAL V4: Target 1 hit on {{ticker}}")
+alertcondition(eventT2, title="Target 2 hit", message="PAL V4: Target 2 hit on {{ticker}}")
+alertcondition(eventT3, title="Target 3 hit", message="PAL V4: Target 3 hit on {{ticker}}")
+alertcondition(eventStop, title="Stop hit", message="PAL V4: stop hit on {{ticker}}")
+alertcondition(eventExit, title="Time or EOD exit", message="PAL V4: time/EOD exit on {{ticker}}")
+
+if confirmed and alertText != ""
+    alert(syminfo.ticker + " " + timeframe.period + "\n" + alertText, alert.freq_once_per_bar_close)
