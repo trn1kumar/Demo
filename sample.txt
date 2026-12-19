@@ -1,4 +1,6 @@
-NATY I WAS NE:NIFTY11
+PAL 5010
+
+Gay SWAP NSENIFTY0,03%)
 
 Bias (15)
 
@@ -10,17 +12,9 @@ NO TRADE: outside session
 
 Watch
 
-BUY CF #40 CHOCH
+Latest setup
 
-Latest-sel 3 0.25 0.5 0
-
-0.5 0930-1445
-
-1330-1445
-
-15 15 15 0
-
-25.679.65
+BUY CE #40 CHOCH
 
 Status
 
@@ -28,19 +22,21 @@ STOPPED OUT (-1R)
 
 Buy zone
 
-Entry SL
+Entry/SL
 
-25750/25740.90
+25752.30/25740.90
 
-T1 123
+auth. X
 
-2760.85/25772.25 / 25783.60
+1.25 0:16 302370.25 0.5 0 0.5/1.5 0930-1445 1330-1445 15 15 15 0
+
+25.679.
 
 Option
 
 ATM 25750 CE
 
-Love
+Above
 
 Round 25900.00 | PWH 26142.05
 
@@ -54,7 +50,7 @@ Closed
 
 Per setup
 
-Avg +0.07R | +1.4 pts (~+0.7 prem) | W 0.79R/L-1R
+Avg +0.07R | +1.4 pts (-+0.7 prem) | W 0.79R/L-1R
 
 Reached
 
@@ -66,7 +62,7 @@ SWP-M: 2 (-0.5R) SWP-m: 23 (+2.6R) RET: 0 (+OR) BOS: 15 (+0.8R)
 
 By time
 
-AM: 25 (+1.2R) Mid: 15 (+1.7R) PM: 0 (+OR)
+AM: 25 (+1.2R) Mid: 15 (+1.7R) PM: 0 (+0R)
 
 By score
 
@@ -76,4 +72,18 @@ Exit-all @T
 
 n=40 | 1R:+4 1.5R:+10 2R:+8 3R:+8
 
-+
+After costs
+
+-5.5R | Avg -0.14R (0.21R cost per setup)
+
+Exit-all net
+
+1R:-4.4 1.5R:+1.6 2R:-0.4 3R:-0.4
+
+Window
+
+15 days | 2.67 setups/day | 30 Nov 2026 to 18 Dec 2026
+
+Confirm
+
+Avg -0.14R, margin 0.29R | not confirmed yet, about 174 setups needed
