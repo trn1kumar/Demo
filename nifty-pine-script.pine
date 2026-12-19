@@ -269,7 +269,8 @@ bool newDay      = timeframe.change("D")
 bool inWindow    = not na(time(timeframe.period, entrySess))
 bool inSkipWin   = useSkipSess and not na(time(timeframe.period, skipSess))
 int  barEndMin   = hour(time_close) * 60 + minute(time_close)
-bool eodNow      = useEod and barEndMin >= eodHour * 60 + eodMinute
+bool dayEndNow   = barEndMin >= eodHour * 60 + eodMinute
+bool eodNow      = useEod and dayEndNow
 
 int expiryDowNum = switch expiryDow
     "Mon" => dayofweek.monday
@@ -302,9 +303,7 @@ f_prevStructTrend(int len) =>
     else if not na(fsl) and close < fsl
         ftr := -1
         fsl := na
-    // [1] the trend at the close of the previous bias-timeframe bar. The request below uses lookahead_on,
-    // so without [1] past bars read a bias bar that has not closed yet, and live signals repaint.
-    ftr
+    ftr[1]
 
 int  htfTrendReq = request.security(syminfo.tickerid, htfTf, f_prevStructTrend(htfPivotLen), lookahead = barmerge.lookahead_on)
 bool htfUsable   = timeframe.in_seconds(htfTf) > timeframe.in_seconds()
@@ -1049,7 +1048,7 @@ if confirmed
                 float favR  = s.riskPts > 0 ? s.dir * (favPx - s.entryPx) / s.riskPts : 0.0
                 if favR > s.testMaxR
                     s.testMaxR := favR
-                if eodNow
+                if dayEndNow
                     tEndNow := true
                     tOutPx  := close
 
@@ -1097,14 +1096,14 @@ f_evaluate(int d, float stopRaw, bool isSweep, bool lvlMajor) =>
     int   needScore = vwapReady ? minScore : math.max(0, minScore - 1)
     float tgtBuf    = lvlTgtBufATR * atrVal
     float t1        = ePx + d * t1RR * rk
-    float t2        = ePx + d * t2RR * rk
+    float t2        = ePx + d * t2Eff * rk
 
     [nextMaj, nextMajName] = f_nearest(ePx, d, true)
     [lvlT2, lvlT2Name]     = f_nearest(ePx + d * ((t1RR + 0.5) * rk + tgtBuf), d, true)
     if useLevelT2 and not na(lvlT2) and math.abs(lvlT2 - ePx) <= t2MaxRR * rk
         t2 := lvlT2 - d * tgtBuf
 
-    float t3 = ePx + d * math.max(t3RR * rk, math.abs(t2 - ePx) + 0.5 * rk)
+    float t3 = ePx + d * math.max(t3Eff * rk, math.abs(t2 - ePx) + 0.5 * rk)
     [lvlT3, lvlT3Name] = f_nearest(t2 + d * (0.5 * rk + tgtBuf), d, true)
     if useLevelT2 and not na(lvlT3) and math.abs(lvlT3 - ePx) <= t3MaxRR * rk
         t3 := lvlT3 - d * tgtBuf
@@ -1304,6 +1303,13 @@ while array.size(setups) > maxSetups
             dropIdx := i
             break
     Setup oldS = array.remove(setups, dropIdx)
+    if oldS.testActive
+        float closeR = oldS.riskPts > 0 ? oldS.dir * (close - oldS.entryPx) / oldS.riskPts : 0.0
+        testCount += 1
+        testR10   += oldS.testMaxR >= 1.0 ? 1.0 : closeR
+        testR15   += oldS.testMaxR >= 1.5 ? 1.5 : closeR
+        testR20   += oldS.testMaxR >= 2.0 ? 2.0 : closeR
+        testR30   += oldS.testMaxR >= 3.0 ? 3.0 : closeR
     line.delete(oldS.entryLine)
     line.delete(oldS.stopLine)
     line.delete(oldS.t1Line)
@@ -1527,7 +1533,8 @@ if barstate.islast
             float avgPrem = optDelta > 0 ? avgPts * optDelta : 0.0
             float avgWinR = statWins > 0 ? statWinRSum / statWins : 0.0
             float avgLosR = statLossCnt > 0 ? statLossRSum / statLossCnt : 0.0
-            float needPct = statWins > 0 and statLossCnt > 0 and avgWinR > 0 and avgLosR < 0 ? 100.0 * (-avgLosR) / (avgWinR - avgLosR) : na
+            float nonFlatShare = statClosed > 0 ? float(statWins + statLossCnt) / float(statClosed) : 0.0
+            float needPct = statWins > 0 and statLossCnt > 0 and avgWinR > 0 and avgLosR < 0 ? 100.0 * (-avgLosR) / (avgWinR - avgLosR) * nonFlatShare : na
             string needTxt = na(needPct) ? "" : ", needs " + str.tostring(needPct, "#.#") + "%"
 
             float pctT1   = statClosed > 0 ? 100.0 * statT1Cnt / statClosed : 0.0
