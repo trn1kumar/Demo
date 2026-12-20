@@ -1,8 +1,10 @@
 //@version=6
-indicator("PA & Liquidity Options Signals V5.3", shorttitle = "PAL V5.3", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+indicator("Price Action & Liquidity Options Signals V5.4", shorttitle = "PAL V5.4", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
 
 // ============================================================================
 // 1. INPUTS
+// PAL V5.4 configuration: chart OHLC = spot/index structure; futures contract = VWAP + volume context.
+// Recommended chart timeframe: 1 minute. Enable both sweep/reclaim and BOS/CHOCH displacement signals.
 // ============================================================================
 string G_STRUCT = "1. Structure"
 int    pivotLen     = input.int(5, "Swing pivot length", minval = 2, group = G_STRUCT)
@@ -35,7 +37,9 @@ float  chopLevel       = input.float(0.15, "Efficiency ratio threshold", minval 
 bool   needVwap        = input.bool(true, "BOS / retest must be on the VWAP side", group = G_FILT)
 string missingVwapMode = input.string("Block entries", "When VWAP is unavailable", options=["Block entries", "Allow without VWAP", "Reduce score"], group=G_FILT)
 bool   vwapAutoFut     = input.bool(true, "VWAP: use the index future automatically", group = G_FILT)
-string vwapSymIn       = input.symbol("", "VWAP source (overrides auto)", group = G_FILT)
+string vwapSymIn       = input.symbol("", "Futures source for VWAP + volume (overrides auto)", group = G_FILT)
+bool   useFutVolScore  = input.bool(true, "Add futures relative-volume confirmation to score", group = G_FILT)
+float  futVolMinRatio  = input.float(1.0, "Futures relative-volume threshold", minval = 0.1, step = 0.1, group = G_FILT)
 string confSymIn       = input.symbol("", "Confirmation index (optional)", group = G_FILT)
 int    maxPerDay       = input.int(6, "Max setups per day (0 = no limit)", minval = 0, group = G_FILT)
 int    lossLock        = input.int(2, "Pause after consecutive stop-outs (0 = off)", minval = 0, group = G_FILT)
@@ -58,6 +62,7 @@ float bookT1Pct       = input.float(65.0, "Position booked at Target 1 (%)", min
 float bookT2Pct       = input.float(20.0, "Position booked at Target 2 (%)", minval = 5.0, maxval = 90.0, step = 5.0, group = G_RISK)
 float minRoomR        = input.float(1.25, "Min room to next major level (R, 0 = off)", minval = 0.0, step = 0.25, group = G_RISK, tooltip = "A major level closer than this cancels the setup. Keep it at Target 1 + 0.5 R so that no major level sits between Target 1 and the area where Target 2 is searched.")
 float minT1Pts        = input.float(0.0, "Min Target 1 distance in points (0 = off)", minval = 0.0, group = G_RISK)
+float t1CostMult      = input.float(0.0, "Min Target 1 distance (x round-trip cost, 0 = off)", minval = 0.0, step = 0.5, group = G_RISK, tooltip = "Skips setups whose Target 1 is too close to cover brokerage and slippage. Try 3.0 on 1m. Round-trip cost in index points = cost per round trip (premium points) / delta.")
 bool  beAfterT1       = input.bool(true, "Move stop to entry after Target 1", group = G_RISK)
 bool  trailAfterT2    = input.bool(true, "Move stop to Target 1 after Target 2", group = G_RISK)
 int   timeStopBars    = input.int(16, "Time stop: bars allowed to reach T1 (0 = off)", minval = 0, group = G_RISK)
@@ -65,7 +70,9 @@ bool  tfScaleTimeStop = input.bool(true, "Scale time stop on 3m/5m to keep ~16m 
 int   maxSetups       = input.int(30, "Setups kept on chart", minval = 5, maxval = 40, group = G_RISK)
 
 string G_ENTRY = "5. Buy zone and early warning"
-bool  showBox      = input.bool(true, "Trade box (wait / buy zone / too late)", group = G_ENTRY)
+bool  showBox      = input.bool(true, "Trade zones: entry zone, risk zone, T1/T2/T3 target zone", group = G_ENTRY)
+bool  showRiskBox  = input.bool(true, "Show risk zone (entry down to stop)", group = G_ENTRY)
+bool  showWaitBox  = input.bool(false, "Show pre-signal WAIT box (sweep start to signal)", group = G_ENTRY)
 int   entryBars    = input.int(3, "Buy zone: bars after the signal", minval = 1, maxval = 20, group = G_ENTRY)
 float chaseR       = input.float(0.25, "Buy zone: entry band around close (R)", minval = 0.05, maxval = 1.0, step = 0.05, group = G_ENTRY)
 bool  useWatch     = input.bool(true, "Early warning: WATCH CE / WATCH PE", group = G_ENTRY)
@@ -87,6 +94,8 @@ bool   useEod      = input.bool(true, "Close open setups at end of day", group =
 int    eodHour     = input.int(15, "End-of-day hour", minval = 0, maxval = 23, group = G_SESS)
 int    eodMinute   = input.int(15, "End-of-day minute", minval = 0, maxval = 59, group = G_SESS)
 int    orMinutes   = input.int(15, "Opening range minutes", minval = 1, group = G_SESS)
+int    sessionOpenHour = input.int(9, "Exchange session open hour", minval = 0, maxval = 23, group = G_SESS)
+int    sessionOpenMinute = input.int(15, "Exchange session open minute", minval = 0, maxval = 59, group = G_SESS)
 
 string G_DISP = "8. Display"
 bool  showLevels  = input.bool(true, "Day / week / opening range levels", group = G_DISP)
@@ -116,6 +125,12 @@ float WATCH_BAND_ATR  = 0.25
 int   BOX_SIDE_TR     = 90
 int   BOX_PART_TR     = 75
 int   BOX_BAND_TR     = 50
+int   ENTRYZ_TR       = 70
+int   RISK_TR         = 90
+int   T1Z_TR          = 88
+int   T2Z_TR          = 82
+int   T3Z_TR          = 76
+int   HIT_TR          = 60
 int   MIDDAY_START    = 690
 int   AFTERNOON_START = 810
 
@@ -205,6 +220,8 @@ type Setup
     box    waitBox    = na
     box    stopBox    = na
     box    tgtBox     = na
+    box    t2Box      = na
+    box    t3Box      = na
     box    bandBox    = na
     box    lateBox    = na
 
@@ -212,7 +229,7 @@ type Setup
 // 4. RUNTIME CHECK & GLOBAL TA / REQUEST SERIES
 // ============================================================================
 if not timeframe.isintraday
-    runtime.error("PAL V5.3 is built for intraday charts (e.g. 1, 3, 5, 15 minutes).")
+    runtime.error("PAL V5.4 is built for intraday charts (e.g. 1, 3, 5, 15 minutes).")
 
 bool  confirmed = barstate.isconfirmed
 float atrVal    = ta.rma(high - low, atrLen)
@@ -246,11 +263,14 @@ float erVal    = erPath > 0 ? erNet / erPath : 0.0
 bool  trending = erVal >= chopLevel
 
 string tickerUp    = str.upper(syminfo.ticker)
-string autoFut     = not vwapAutoFut ? "" : tickerUp == "NIFTY" ? "NSE:NIFTY1!" : tickerUp == "BANKNIFTY" ? "NSE:BANKNIFTY1!" : tickerUp == "SENSEX" ? "" : ""
+string autoFut     = not vwapAutoFut ? "" : tickerUp == "NIFTY" ? "NSE:NIFTY1!" : tickerUp == "BANKNIFTY" ? "NSE:BANKNIFTY1!" : ""
 string vwapTicker  = vwapSymIn != "" ? vwapSymIn : autoFut != "" ? autoFut : syminfo.tickerid
 bool   vwapOnChart = vwapTicker == syminfo.tickerid
 
-[vwapSrcClose, vwapSrcVal] = request.security(vwapTicker, timeframe.period, [close, ta.vwap(hlc3)], ignore_invalid_symbol = true)
+[vwapSrcClose, vwapSrcVal, futVolume, futVolumeAvg] = request.security(vwapTicker, timeframe.period, [close, ta.vwap(hlc3), volume, ta.sma(volume, 20)], ignore_invalid_symbol = true)
+bool futVolReady = not na(futVolume) and not na(futVolumeAvg) and futVolumeAvg > 0
+float futRelVol = futVolReady ? futVolume / futVolumeAvg : na
+bool futVolConfirmed = futVolReady and futRelVol >= futVolMinRatio
 bool vwapReady = not na(vwapSrcVal)
 bool aboveVwap = vwapReady and vwapSrcClose > vwapSrcVal
 bool belowVwap = vwapReady and vwapSrcClose < vwapSrcVal
@@ -326,7 +346,7 @@ var int   dayStart   = na
 var bool  orDone     = false
 bool      orJustDone = false
 
-int sessionOpen = timestamp(syminfo.timezone, year, month, dayofmonth, 9, 15)
+int sessionOpen = timestamp(syminfo.timezone, year, month, dayofmonth, sessionOpenHour, sessionOpenMinute)
 if newDay or na(dayStart)
     dayOpen := open
     orHigh := na
@@ -488,7 +508,7 @@ f_nearest(float px, int d, bool majorOnly) =>
     float best = na
     string bestName = ""
     for lv in levels
-        bool alive = lv.daily or not (lv.swept or lv.broken)
+        bool alive = not (lv.swept or lv.broken)
         if alive and (not majorOnly or lv.major)
             if d == 1 and lv.price > px and (na(best) or lv.price < best)
                 best := lv.price
@@ -496,6 +516,14 @@ f_nearest(float px, int d, bool majorOnly) =>
             if d == -1 and lv.price < px and (na(best) or lv.price > best)
                 best := lv.price
                 bestName := lv.name
+    // Active opposing zones are obstacles too: supply above longs, demand below shorts.
+    for z in zones
+        if z.active and d == 1 and z.dir == -1 and z.bottom > px and (na(best) or z.bottom < best)
+            best := z.bottom
+            bestName := "SUPPLY"
+        if z.active and d == -1 and z.dir == 1 and z.top < px and (na(best) or z.top > best)
+            best := z.top
+            bestName := "DEMAND"
     [best, bestName]
 
 f_pendingSweep(int sd) =>
@@ -562,6 +590,15 @@ f_premTxt(Setup s, float lvlPx) =>
 f_pctTxt(float fromPx, float toPx) =>
     float pct = fromPx != 0 ? 100.0 * (toPx - fromPx) / fromPx : 0.0
     (pct >= 0 ? "+" : "") + str.tostring(pct, "#.#") + "%"
+
+f_rTxt(Setup s, float px) =>
+    str.tostring(s.riskPts > 0 ? math.abs(px - s.entryPx) / s.riskPts : 0.0, "#.##") + "R"
+
+f_freezeBox(box bx) =>
+    if not na(bx)
+        box.set_extend(bx, extend.none)
+        box.set_right(bx, bar_index)
+    true
 
 f_watchBox(int fromBar, float hi, float lo) =>
     box.new(fromBar, hi, bar_index + WATCH_AHEAD, lo, border_color = color.new(C_WATCH, 20), border_style = line.style_dashed, bgcolor = color.new(C_BEAR, BOX_SIDE_TR))
@@ -655,14 +692,21 @@ f_newSetup(int sid, int d, string knd, bool isSwMaj, int sc, float ePx, float sP
     string num = " #" + str.tostring(sid) + "  "
 
     if showBox
-        int    waitLeft = math.min(nz(waitFrom, bar_index), bar_index - WAIT_MIN_BARS)
-        float  band     = chaseR * s.riskPts
-        string farSide  = d == 1 ? text.align_top : text.align_bottom
-        string stopSide = d == 1 ? text.align_bottom : text.align_top
-        s.waitBox := box.new(waitLeft, math.max(sPx, s.farPx), bar_index, math.min(sPx, s.farPx), border_color = color.new(C_BEAR, 80), bgcolor = color.new(C_BEAR, BOX_SIDE_TR), text = "WAIT", text_size = size.tiny, text_color = color.new(C_BEAR, 30), text_halign = text.align_center, text_valign = farSide, text_wrap = text.wrap_auto)
-        s.stopBox := box.new(bar_index, math.max(sPx, ePx), s.winEndBar, math.min(sPx, ePx), border_color = color.new(C_BEAR, 60), bgcolor = color.new(C_BEAR, BOX_PART_TR), text = "SL", text_size = size.tiny, text_color = color.new(C_BEAR, 20), text_halign = text.align_center, text_valign = stopSide, text_wrap = text.wrap_auto)
-        s.tgtBox  := box.new(bar_index, math.max(ePx, s.farPx), s.winEndBar, math.min(ePx, s.farPx), border_color = color.new(C_BULL, 60), bgcolor = color.new(C_BULL, BOX_PART_TR), text = "BUY", text_size = size.tiny, text_color = color.new(C_BULL, 10), text_halign = text.align_center, text_valign = farSide, text_wrap = text.wrap_auto)
-        s.bandBox := box.new(bar_index, ePx + band, s.winEndBar, ePx - band, border_color = color.new(C_BULL, 30), bgcolor = color.new(C_BULL, BOX_BAND_TR))
+        float band   = chaseR * s.riskPts
+        float riskHi = math.max(sPx, ePx)
+        float riskLo = math.min(sPx, ePx)
+        if showWaitBox
+            int waitLeft = math.min(nz(waitFrom, bar_index), bar_index - WAIT_MIN_BARS)
+            s.waitBox := box.new(waitLeft, riskHi, bar_index, riskLo, border_color = color.new(C_WATCH, 70), bgcolor = color.new(C_WATCH, 90), text = "WAIT", text_size = size.tiny, text_color = color.new(C_WATCH, 20), text_halign = text.align_center, text_valign = d == 1 ? text.align_bottom : text.align_top, text_wrap = text.wrap_auto)
+        if showRiskBox
+            s.stopBox := box.new(bar_index, riskHi, bar_index + 1, riskLo, border_color = color.new(C_BEAR, 75), bgcolor = color.new(C_BEAR, RISK_TR), extend = extend.right)
+        // Large green target zone on the right: entry to T1, T1 to T2, T2 to T3 (or T2 when T3 is off).
+        s.tgtBox := box.new(bar_index, math.max(ePx, t1), bar_index + 1, math.min(ePx, t1), border_color = color.new(C_BULL, 70), bgcolor = color.new(C_BULL, T1Z_TR), extend = extend.right)
+        s.t2Box  := box.new(bar_index, math.max(t1, t2), bar_index + 1, math.min(t1, t2), border_color = color.new(C_BULL, 70), bgcolor = color.new(C_BULL, T2Z_TR), extend = extend.right)
+        if not na(t3)
+            s.t3Box := box.new(bar_index, math.max(t2, t3), bar_index + 1, math.min(t2, t3), border_color = color.new(C_BULL, 70), bgcolor = color.new(C_BULL, T3Z_TR), extend = extend.right)
+        // Light red entry zone: valid only for the buy window after the confirmation candle.
+        s.bandBox := box.new(bar_index, ePx + band, s.winEndBar, ePx - band, border_color = color.new(C_BEAR, 30), bgcolor = color.new(C_BEAR, ENTRYZ_TR), text = "ENTRY ZONE", text_size = size.tiny, text_color = C_BEAR, text_halign = text.align_center, text_valign = text.align_center, text_wrap = text.wrap_auto)
 
     s.entryLine  := line.new(bar_index, ePx, bar_index + 1, ePx, extend = extend.right, color = C_ENTRY, width = 2)
     s.stopLine   := line.new(bar_index, sPx, bar_index + 1, sPx, extend = extend.right, color = C_BEAR, width = 2)
@@ -670,12 +714,12 @@ f_newSetup(int sid, int d, string knd, bool isSwMaj, int sc, float ePx, float sP
     s.t2Line     := line.new(bar_index, t2, bar_index + 1, t2, extend = extend.right, color = C_T2, width = 2)
     s.entryLabel := label.new(x1, ePx, "ENTRY" + num + f_px(ePx), style = label.style_label_left, color = C_ENTRY, textcolor = C_TEXT, size = size.tiny)
     s.stopLabel  := label.new(x1, sPx, "STOP" + num + f_px(sPx), style = label.style_label_left, color = C_BEAR, textcolor = C_TEXT, size = size.tiny)
-    s.t1Label    := label.new(x1, t1, "T1" + num + f_px(t1), style = label.style_label_left, color = C_BULL, textcolor = C_TEXT, size = size.tiny)
-    s.t2Label    := label.new(x1, t2, "T2" + num + f_px(t2), style = label.style_label_left, color = C_T2, textcolor = color.black, size = size.tiny)
+    s.t1Label    := label.new(x1, t1, "T1" + num + f_px(t1) + " (" + f_rTxt(s, t1) + ")", style = label.style_label_left, color = C_BULL, textcolor = C_TEXT, size = size.tiny)
+    s.t2Label    := label.new(x1, t2, "T2" + num + f_px(t2) + " (" + f_rTxt(s, t2) + ")", style = label.style_label_left, color = C_T2, textcolor = color.black, size = size.tiny)
 
     if not na(t3)
         s.t3Line  := line.new(bar_index, t3, bar_index + 1, t3, extend = extend.right, color = C_T3, width = 2)
-        s.t3Label := label.new(x1, t3, "T3" + num + f_px(t3), style = label.style_label_left, color = C_T3, textcolor = color.black, size = size.tiny)
+        s.t3Label := label.new(x1, t3, "T3" + num + f_px(t3) + " (" + f_rTxt(s, t3) + ")", style = label.style_label_left, color = C_T3, textcolor = color.black, size = size.tiny)
 
     float infoY = showBox ? sPx : (d == 1 ? low : high)
     s.infoLabel := label.new(bar_index, infoY, f_infoText(s), style = d == 1 ? label.style_label_up : label.style_label_down, color = d == 1 ? C_BULL : C_BEAR, textcolor = C_TEXT, size = size.small, textalign = text.align_left)
@@ -691,12 +735,12 @@ f_result(Setup s, float exitPx) =>
 
 f_closeWindow(Setup s, string caption, bool startLate) =>
     s.winOpen := false
-    if showBox
-        box.set_right(s.stopBox, bar_index)
-        box.set_right(s.tgtBox, bar_index)
+    if showBox and not na(s.bandBox)
         box.set_right(s.bandBox, bar_index)
-        if startLate
-            s.lateBox := box.new(bar_index, math.max(s.stop0, s.farPx), bar_index + 1, math.min(s.stop0, s.farPx), border_color = color.new(C_BEAR, 80), bgcolor = color.new(C_BEAR, BOX_SIDE_TR), text = caption, text_size = size.tiny, text_color = color.new(C_BEAR, 30), text_halign = text.align_center, text_valign = s.dir == 1 ? text.align_top : text.align_bottom, text_wrap = text.wrap_auto)
+        box.set_bgcolor(s.bandBox, color.new(C_MUTED, 85))
+        box.set_border_color(s.bandBox, color.new(C_MUTED, 55))
+        box.set_text_color(s.bandBox, color.new(C_MUTED, 10))
+        box.set_text(s.bandBox, caption)
     true
 
 f_finish(Setup s, string st, float exitPx, float r) =>
@@ -706,8 +750,11 @@ f_finish(Setup s, string st, float exitPx, float r) =>
     s.premExit := s.dir == 1 ? cePx : pePx
     if s.winOpen
         f_closeWindow(s, "", false)
-    if not na(s.lateBox)
-        box.set_right(s.lateBox, bar_index)
+    if showBox
+        f_freezeBox(s.stopBox)
+        f_freezeBox(s.tgtBox)
+        f_freezeBox(s.t2Box)
+        f_freezeBox(s.t3Box)
     line.set_extend(s.entryLine, extend.none)
     line.set_extend(s.stopLine, extend.none)
     line.set_extend(s.t1Line, extend.none)
@@ -954,6 +1001,10 @@ if confirmed
                         label.set_y(s.stopLabel, s.entryPx)
                         label.set_text(s.stopLabel, "STOP #" + str.tostring(s.id) + " at entry " + f_px(s.entryPx))
                     label.set_text(s.infoLabel, f_infoText(s))
+                    if showBox and not na(s.tgtBox)
+                        box.set_bgcolor(s.tgtBox, color.new(C_BULL, HIT_TR))
+                    if beAfterT1 and showBox
+                        f_freezeBox(s.stopBox)
 
                 if hitT2 and not s.t2Hit
                     if na(s.t3Px)
@@ -974,6 +1025,8 @@ if confirmed
                             label.set_y(s.stopLabel, s.t1Px)
                             label.set_text(s.stopLabel, "STOP #" + str.tostring(s.id) + " at T1 " + f_px(s.t1Px))
                         label.set_text(s.infoLabel, f_infoText(s))
+                        if showBox and not na(s.t2Box)
+                            box.set_bgcolor(s.t2Box, color.new(C_BULL, HIT_TR))
 
                 if endAs == "" and hitT3 and s.t2Hit
                     s.t3Hit := true
@@ -1050,6 +1103,8 @@ if confirmed
                 else if not na(s.lateBox)
                     box.set_right(s.lateBox, bar_index + 1)
 
+        // Conservative OHLC simulation: stop is checked before any favourable excursion.
+        // This avoids assuming a target was reached first when intrabar ordering is unknown.
         if s.testActive and bar_index > s.entryBar
             bool  tStopHit = s.dir == 1 ? low <= s.stop0 : high >= s.stop0
             bool  tNewDay  = newDay
@@ -1117,6 +1172,7 @@ f_evaluate(int d, float stopRaw, bool isSweep, bool lvlMajor) =>
     sc += (d == 1 ? bullDisp : bearDisp) ? 1 : 0
     sc += f_inZone(d) ? 1 : 0
     sc += (d == 1 ? confBull : confBear) ? 1 : 0
+    sc += useFutVolScore and futVolConfirmed ? 1 : 0
 
     int   needScore = not vwapReady and missingVwapMode == "Reduce score" ? math.max(0, minScore - 1) : minScore
     float tgtBuf    = lvlTgtBufATR * atrVal
@@ -1167,6 +1223,8 @@ f_evaluate(int d, float stopRaw, bool isSweep, bool lvlMajor) =>
         why := "no room to " + nextMajName
     else if minT1Pts > 0 and math.abs(t1 - ePx) < minT1Pts
         why := "small target"
+    else if t1CostMult > 0 and math.abs(t1 - ePx) < t1CostMult * costPts
+        why := "target below cost"
 
     if why == "" and (d * (ePx - math.round_to_mintick(sPx)) <= 0 or d * (ePx - math.round_to_mintick(sPx)) > maxRiskATR * atrVal)
         why := "rounded stop invalid"
@@ -1358,6 +1416,8 @@ while array.size(setups) > maxSetups
     box.delete(oldS.waitBox)
     box.delete(oldS.stopBox)
     box.delete(oldS.tgtBox)
+    box.delete(oldS.t2Box)
+    box.delete(oldS.t3Box)
     box.delete(oldS.bandBox)
     box.delete(oldS.lateBox)
 
@@ -1373,6 +1433,8 @@ plot(showLevels and not newDay ? dayOpen : na, "Day open", color = color.new(col
 plot(showLevels and orDone and not newDay ? orHigh : na, "ORH", color = color.new(color.teal, 20), style = plot.style_linebr)
 plot(showLevels and orDone and not newDay ? orLow : na, "ORL", color = color.new(color.teal, 20), style = plot.style_linebr)
 plot(showVwap and vwapOnChart ? vwapSrcVal : na, "VWAP", color = color.new(color.purple, 10), linewidth = 2)
+plotshape(sigBull, "BUY CE confirmed", style = shape.triangleup, location = location.belowbar, color = C_BULL, size = size.small, text = "CE", textcolor = C_BULL)
+plotshape(sigBear, "BUY PE confirmed", style = shape.triangledown, location = location.abovebar, color = C_BEAR, size = size.small, text = "PE", textcolor = C_BEAR)
 
 f_lvlLabel(float px, string nm, color tc) =>
     if not na(px)
@@ -1532,21 +1594,21 @@ if barstate.islast
         if not na(dnMajPx) and dnMajPx != dnPx
             dnTxt += " | " + dnMajName + " " + f_px(dnMajPx)
 
-        f_cell(0, 0, "PAL V5.3", C_TEXT)
-        f_cell(1, 0, syminfo.ticker + " " + timeframe.period + (vwapOnChart ? "" : " | VWAP " + vwapTicker), C_TEXT)
+        f_cell(0, 0, "PAL V5.4 | SPOT + FUTURES", C_TEXT)
+        f_cell(1, 0, syminfo.ticker + " " + timeframe.period + " | STRUCTURE: CHART" + (vwapOnChart ? " | VWAP SRC: CHART" : " | FUTURES: " + vwapTicker) + (tickerUp == "SENSEX" and vwapOnChart ? " | SET FUTURES SYMBOL" : ""), C_TEXT)
         f_cell(0, 1, "Bias (" + (htfUsable ? htfTf : "chart") + ")", C_LABEL)
         f_cell(1, 1, biasTxt, biasCol)
         f_cell(0, 2, "State", C_LABEL)
-        f_cell(1, 2, stateTxt, stateCol)
+        f_cell(1, 2, stateTxt + (timeframe.in_seconds() == 60 ? "" : " | USE 1m CHART"), stateCol)
         f_cell(0, 3, "Watch", C_LABEL)
-        f_cell(1, 3, watchTxt, watchTxt == "-" or watchTxt == "off" ? C_LABEL : C_WATCH)
+        f_cell(1, 3, watchTxt + (futVolReady ? " | FUT RVOL " + str.tostring(futRelVol, "#.##") : " | FUT VOL N/A"), watchTxt == "-" or watchTxt == "off" ? C_LABEL : C_WATCH)
         f_cell(0, 4, "Latest setup", C_LABEL)
         f_cell(1, 4, lastSide, lastCol)
         f_cell(0, 5, "Status", C_LABEL)
         f_cell(1, 5, lastStat, C_TEXT)
         f_cell(0, 6, "Buy zone", C_LABEL)
         f_cell(1, 6, lastZone, zoneCol)
-        f_cell(0, 7, "Entry / SL", C_LABEL)
+        f_cell(0, 7, "Signal close / SL", C_LABEL)
         f_cell(1, 7, lastES, C_TEXT)
         f_cell(0, 8, "T1 / T2 / T3", C_LABEL)
         f_cell(1, 8, lastT, C_TEXT)
@@ -1601,7 +1663,7 @@ if barstate.islast
             string cfNeedTxt = not na(ciMargin) and not na(cfNeed) and math.abs(afterCostAvg) <= ciMargin ? (cfNeed > 5000 ? ", more than 5000 setups under independence assumption" : ", about " + str.tostring(cfNeed, "#") + " setups under independence assumption") : ""
             string cfTxt     = statClosed > 1 ? "Avg " + (afterCostAvg >= 0 ? "+" : "") + str.tostring(afterCostAvg, "#.##") + "R, margin " + str.tostring(ciMargin, "#.##") + "R | " + cfVerdict + cfNeedTxt : ""
 
-            f_cell(0, 12, "Closed", C_LABEL)
+            f_cell(0, 12, "Closed*", C_LABEL)
             f_cell(1, 12, closedLine, C_TEXT)
             f_cell(0, 13, "Per setup", C_LABEL)
             f_cell(1, 13, perLine, C_TEXT)
@@ -1621,8 +1683,8 @@ if barstate.islast
             f_cell(1, 20, exitNetTxt, C_TEXT)
             f_cell(0, 21, "Window", C_LABEL)
             f_cell(1, 21, winTxt, C_TEXT)
-            f_cell(0, 22, "Confirm", C_LABEL)
-            f_cell(1, 22, cfTxt, C_TEXT)
+            f_cell(0, 22, "Model note", C_LABEL)
+            f_cell(1, 22, "*Signal-close stats, no buy-zone fills. " + cfTxt, C_TEXT)
         else
             for r = 12 to 22
                 f_cell(0, r, "", C_PANEL)
