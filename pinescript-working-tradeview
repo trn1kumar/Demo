@@ -1,517 +1,871 @@
 //@version=6
-// Expert Check for OPTION PRICE calls (NIFTY / SENSEX). A second opinion on calls given by someone else.
-// Works on an OPTION chart (draws entry, SL and targets of calls for that option) and on the NIFTY or SENSEX INDEX chart (checks all calls together).
-// It also draws its own GOOD setups, up to 6 a day (pullback or 1-hour breakout), and says if they AGREE with his call.
-// READY = a setup is forming, prepare the order but do not buy. BUY = the setup candle has closed.
-// Its own setups were only about break-even in tests, so use them to confirm his calls, not as trades by themselves.
-//
-// GOOD needs all three, judged on the index: 1. index outside the 9:15 to 9:30 range  2. SL not too tight  3. the day already moving his way.
-// EXIT only at: SL, the final target, a 15-minute index close beyond EMA 9 after T1, or 15:15. After T1 the SL moves to entry.
-// Everything is judged on closed candles. SL is assumed first if a candle touches both.
-indicator("Expert Check, option prices", shorttitle = "EXPERT-CHECK OPT v5", overlay = true, max_lines_count = 500, max_labels_count = 500)
+// Expert Check for OPTION PRICE calls (NIFTY / SENSEX)
+// V5.1 - conservative entry handling, timeframe validation,
+// full-date resets, max-loss guard and alerts for all active calls.
+
+indicator("Expert Check, option prices V5.1",
+     shorttitle = "EXPERT-CHECK OPT v5.1",
+     overlay = true,
+     max_lines_count = 500,
+     max_labels_count = 500,
+     dynamic_requests = true)
 
 const string TZ = "Asia/Kolkata"
 const string G1 = "1. His calls"
 const string G2 = "2. Money"
 const string G3 = "3. Rules"
 const string G4 = "4. Display and symbols"
-const float  DELTA = 0.5 // rough option move for each index point
-const int    MAXC  = 30  // TradingView limits how many symbols one script may fetch
+const float DELTA = 0.5
+const int MAXC = 30
 
-string callTxt = input.text_area("", "One call per line: DD/MM HH:MM NIFTY 25300 PE entry SL T1 T2 T3", group = G1, tooltip = "Example: 28/12 10:45 NIFTY 25300 PE 185 SL 165 T1 205 T2 225 T3 245\nT1 T2 T3 are optional (then 1x, 2x and 3x the SL distance).\nExpiry is the next Tuesday for NIFTY and Thursday for SENSEX. If a holiday moves it, or he uses another expiry, add X and the date, for example X04/01.\nAdd @ and your own fill if you entered at another price, for example @188.\nThe last line is the active call. Only the last 30 calls are used.")
+string callTxt = input.text_area(
+     "",
+     "One call per line: DD/MM HH:MM NIFTY 25300 PE entry SL T1 T2 T3",
+     group = G1,
+     tooltip = "Example: 28/12 10:45 NIFTY 25300 PE 185 165 205 225 245\nT1 T2 T3 are optional. If omitted, targets use 1x, 2x and 3x the SL distance.\nExpiry defaults to the next Tuesday for NIFTY and Thursday for SENSEX. Add X and the expiry date to override, e.g. X04/01.\nAdd @ and your own fill if you entered at another price, e.g. @188.\nThe last 30 calls are used.")
 
-int    lots    = input.int(1, "Lots", minval = 1, group = G2)
-int    lotN    = input.int(65, "NIFTY lot size", minval = 1, group = G2)
-int    lotS    = input.int(20, "SENSEX lot size", minval = 1, group = G2)
-float  maxLoss = input.float(2000, "Max loss per trade (Rs)", minval = 100, step = 100, group = G2)
-float  costRs  = input.float(80, "Fees and slippage per trade (Rs)", minval = 0, step = 10, group = G2)
+int lots = input.int(1, "Lots", minval = 1, group = G2)
+int lotN = input.int(65, "NIFTY lot size", minval = 1, group = G2)
+int lotS = input.int(20, "SENSEX lot size", minval = 1, group = G2)
+float maxLoss = input.float(2000, "Max loss per trade (Rs)", minval = 100, step = 100, group = G2)
+float costRs = input.float(80, "Fees and slippage per trade (Rs)", minval = 0, step = 10, group = G2)
 
-string goalIn  = input.string("T3", "Final target", options = ["T3", "T2", "T1"], group = G3)
-float  lateMax = input.float(0.5, "Too late after price moves this much of the SL distance", minval = 0.1, maxval = 1, step = 0.1, group = G3)
-int    waitMin = input.int(30, "Drop the call if not filled in (minutes)", minval = 5, maxval = 120, group = G3)
-bool   useRev  = input.bool(true, "Exit on a 15-minute index reversal after T1", group = G3)
-float  minSl   = input.float(12, "SL must be at least, % of average daily range", minval = 0, maxval = 50, step = 1, group = G3) * 0.01
-float  minMove = input.float(20, "Day move his way must be at least, % of average daily range", minval = 0, maxval = 100, step = 5, group = G3) * 0.01
+string goalIn = input.string("T3", "Final target", options = ["T3", "T2", "T1"], group = G3)
+float lateMax = input.float(0.5, "Too late after price moves this much of the SL distance", minval = 0.1, maxval = 1, step = 0.1, group = G3)
+int waitMin = input.int(30, "Drop the call if not filled in (minutes)", minval = 5, maxval = 120, group = G3)
+bool useRev = input.bool(true, "Exit on a 15-minute index reversal after T1", group = G3)
+float minSl = input.float(12, "SL must be at least, % of average daily range", minval = 0, maxval = 50, step = 1, group = G3) * 0.01
+float minMove = input.float(20, "Day move his way must be at least, % of average daily range", minval = 0, maxval = 100, step = 5, group = G3) * 0.01
 
-bool   showEx   = input.bool(true, "Show the script's own setups", group = G4)
-int    sigMin   = input.int(5, "Setup candle (minutes)", options = [1, 3, 5], group = G4, tooltip = "The BUY label comes when this candle closes. 5 tested best. 1 and 3 are faster but gave more false setups.")
-bool   showRdy  = input.bool(true, "Show READY while a setup is forming", group = G4)
-bool   ownAl    = input.bool(true, "Alerts for READY and for the script's own setups", group = G4)
-int    exDays   = input.int(10, "Own setups from the last (days)", minval = 1, maxval = 40, group = G4)
-bool   exWeak   = input.bool(false, "Show WEAK setups too (not advised)", group = G4)
-int    maxDay   = input.int(6, "Most own setups in a day", minval = 1, maxval = 10, group = G4)
-int    agreeMin = input.int(30, "Script agrees if its setup is within (minutes)", minval = 5, maxval = 90, group = G4)
-string posA     = input.string("Top right", "Panel position", options = ["Top right", "Top left", "Bottom right", "Bottom left"], group = G4)
-string posB     = input.string("Bottom right", "List position", options = ["Top right", "Top left", "Bottom right", "Bottom left"], group = G4)
-bool   showList = input.bool(true, "Show the list of calls", group = G4)
-string preN     = input.string("NSE:NIFTY", "NIFTY option symbol starts with", group = G4)
-string preS     = input.string("BSE:BSX", "SENSEX option symbol starts with", group = G4, tooltip = "Search a SENSEX option in TradingView. If its name starts with something else, type it here.")
+bool showEx = input.bool(true, "Show the script's own setups", group = G4)
+int sigMin = input.int(5, "Setup candle (minutes)", options = [1, 3, 5], group = G4)
+bool showRdy = input.bool(true, "Show READY while a setup is forming", group = G4)
+bool ownAl = input.bool(true, "Alerts for READY and for the script's own setups", group = G4)
+int exDays = input.int(10, "Own setups from the last (days)", minval = 1, maxval = 40, group = G4)
+bool exWeak = input.bool(false, "Show WEAK setups too (not advised)", group = G4)
+int maxDay = input.int(6, "Most own setups in a day", minval = 1, maxval = 10, group = G4)
+int agreeMin = input.int(30, "Script agrees if its setup is within (minutes)", minval = 5, maxval = 90, group = G4)
+string posA = input.string("Top right", "Panel position", options = ["Top right", "Top left", "Bottom right", "Bottom left"], group = G4)
+string posB = input.string("Bottom right", "List position", options = ["Top right", "Top left", "Bottom right", "Bottom left"], group = G4)
+bool showList = input.bool(true, "Show the list of calls", group = G4)
+string preN = input.string("NSE:NIFTY", "NIFTY option symbol starts with", group = G4)
+string preS = input.string("BSE:BSX", "SENSEX option symbol starts with", group = G4)
 
-// ---------- chart and index ----------
-int    tfMin = timeframe.isminutes ? timeframe.multiplier : 0
-bool   isOpt = syminfo.type == "option"
-bool   tfOk  = tfMin == 1 or tfMin == 3 or tfMin == 5
-bool   sigOk = tfOk and sigMin % math.max(tfMin, 1) == 0 // the setup candle must be made of whole chart candles
-bool   isSen = str.contains(syminfo.ticker, "SENSEX") or str.startswith(syminfo.ticker, "BSX")
-// only NIFTY 50 itself and its options. Other names such as NIFTY_MID_SELECT also start with NIFTY
-bool   isNif = not isSen and (syminfo.ticker == "NIFTY" or str.match(syminfo.ticker, "^NIFTY[0-9]+[CP][0-9]") != "")
-// CE or PE of the chart's own option, read from its name (for example NIFTY261229C25250)
-int    optIx = not isOpt ? 0 : str.match(syminfo.ticker, "[0-9]C[0-9]") != "" ? 1 : str.match(syminfo.ticker, "[0-9]P[0-9]") != "" ? -1 : 0
+// ============================================================================
+// CHART AND TIMEFRAME VALIDATION
+// ============================================================================
 
-int  startMin = hour(time, TZ) * 60 + minute(time, TZ)
-int  endMin   = startMin + tfMin
-bool newDay   = na(time[1]) or dayofmonth(time, TZ) != dayofmonth(time[1], TZ)
+int tfMin = timeframe.isminutes ? timeframe.multiplier : 0
+bool isOpt = syminfo.type == "option"
+bool tfOk = tfMin == 1 or tfMin == 3 or tfMin == 5
 
-// index values on the same candles: close, day open, opening range, the 15-minute candle against its EMA 9,
-// and the script's own setups on the setup candle (also while it is still forming). sig +1/-1 = pullback to EMA 21 with a rejection candle,
-// +2/-2 = close beyond the last hour. gap = distance from the close to the SL level
-ph0(array<float> a) => array.size(a) > 0 ? array.get(a, array.size(a) - 1) : na
+// 1m chart can construct 1m/3m/5m setups.
+// 3m chart can only use 3m setups.
+// 5m chart can only use 5m setups.
+bool sigOk = tfOk and tfMin <= sigMin and sigMin % math.max(tfMin, 1) == 0
 
-// highest (k = 1) or lowest (k = -1) of the last three values
+bool isSen = str.contains(syminfo.ticker, "SENSEX") or str.startswith(syminfo.ticker, "BSX")
+bool isNif = not isSen and (syminfo.ticker == "NIFTY" or str.match(syminfo.ticker, "^NIFTY[0-9]+[CP][0-9]") != "")
+
+int optIx = not isOpt ? 0 :
+     str.match(syminfo.ticker, "[0-9]C[0-9]") != "" ? 1 :
+     str.match(syminfo.ticker, "[0-9]P[0-9]") != "" ? -1 : 0
+
+int startMin = hour(time, TZ) * 60 + minute(time, TZ)
+int endMin = startMin + tfMin
+
+// Full calendar-date comparison. This handles month/year transitions.
+bool newDay = na(time[1]) or
+     year(time, TZ) != year(time[1], TZ) or
+     month(time, TZ) != month(time[1], TZ) or
+     dayofmonth(time, TZ) != dayofmonth(time[1], TZ)
+
+// Only aligned timestamps can be checked against the previous chart candle.
+// Calls at non-aligned times are rejected rather than using a candle that
+// may have closed after the call was issued.
+
+ph0(array<float> a) =>
+    array.size(a) > 0 ? array.get(a, array.size(a) - 1) : na
+
 last3(array<float> a, int k) =>
     int n = array.size(a)
     float u = array.get(a, n - 1)
     float v = array.get(a, n - 2)
     float w = array.get(a, n - 3)
-    k > 0 ? math.max(u, v, w) : math.min(u, v, w)
+    k > 0 ? math.max(u, math.max(v, w)) : math.min(u, math.min(v, w))
+
+// ============================================================================
+// INDEX CONTEXT
+// ============================================================================
 
 f_ctx() =>
-    int  m  = hour(time, TZ) * 60 + minute(time, TZ)
-    bool nd = na(time[1]) or dayofmonth(time, TZ) != dayofmonth(time[1], TZ)
+    int m = hour(time, TZ) * 60 + minute(time, TZ)
+
+    bool nd = na(time[1]) or
+         year(time, TZ) != year(time[1], TZ) or
+         month(time, TZ) != month(time[1], TZ) or
+         dayofmonth(time, TZ) != dayofmonth(time[1], TZ)
+
     var float dOpen = na
     var float oHigh = na
-    var float oLow  = na
+    var float oLow = na
     var float ema15 = na
-    var float o5 = na
-    var float h5 = na
-    var float l5 = na
     var float e9 = na
     var float e21 = na
+    var float pc = na
+    var float side = 0.0
+
+    var float setupOpen = na
+    var float setupHigh = na
+    var float setupLow = na
+
     var array<float> hh = array.new<float>()
     var array<float> ll = array.new<float>()
-    var float pc = na
-    float side = 0.0
-    float sig  = 0.0
-    float gap  = na
+
+    float sig = 0.0
+    float gap = na
+
     if nd
         dOpen := open
         oHigh := high
-        oLow  := low
+        oLow := low
     else if m < 570
-        oHigh := math.max(oHigh, high)
-        oLow  := math.min(oLow, low)
+        oHigh := math.max(nz(oHigh, high), high)
+        oLow := math.min(nz(oLow, low), low)
+
+    // Keep the most recent completed 15-minute direction.
+    // Unlike the original version, it is not reset to zero on every bar.
     if (m + tfMin) % 15 == 0
         ema15 := na(ema15) ? close : ema15 + 0.2 * (close - ema15)
-        side  := close > ema15 ? 1.0 : close < ema15 ? -1.0 : 0.0
-    if nd or m % sigMin < tfMin
-        o5 := open
-        h5 := high
-        l5 := low
+        side := close > ema15 ? 1.0 : close < ema15 ? -1.0 : 0.0
+
+    // Setup candle aggregation.
+    // This is valid because sigOk restricts the chart/setup combinations.
+    bool setupStart = nd or m % sigMin == 0
+
+    if setupStart
+        setupOpen := open
+        setupHigh := high
+        setupLow := low
     else
-        h5 := math.max(h5, high)
-        l5 := math.min(l5, low)
-    float x9  = na(e9) ? close : e9 + (close - e9) * 2 / 10
-    float x21 = na(e21) ? close : e21 + (close - e21) * 2 / 22
-    float rg  = math.max(h5 - l5, 0.05)
-    if x9 > x21 and l5 <= x21 and close > x9 and close > o5 and (close - l5) / rg > 0.6
+        setupHigh := math.max(nz(setupHigh, high), high)
+        setupLow := math.min(nz(setupLow, low), low)
+
+    float x9 = na(e9) ? close : e9 + (close - e9) * 2.0 / 10.0
+    float x21 = na(e21) ? close : e21 + (close - e21) * 2.0 / 22.0
+
+    float rg = math.max(nz(setupHigh, high) - nz(setupLow, low), 0.05)
+
+    if x9 > x21 and setupLow <= x21 and close > x9 and close > setupOpen and (close - setupLow) / rg > 0.6
         sig := 1.0
-        gap := close - math.min(l5, ph0(ll))
-    else if x9 <= x21 and h5 >= x21 and close < x9 and close < o5 and (h5 - close) / rg > 0.6
+        gap := close - math.min(setupLow, nz(ph0(ll), setupLow))
+
+    else if x9 <= x21 and setupHigh >= x21 and close < x9 and close < setupOpen and (setupHigh - close) / rg > 0.6
         sig := -1.0
-        gap := math.max(h5, ph0(hh)) - close
+        gap := math.max(setupHigh, nz(ph0(hh), setupHigh)) - close
+
     else if array.size(hh) >= 60 / sigMin
         float top = array.max(hh)
         float bot = array.min(ll)
+
         if close > top and pc <= top
             sig := 2.0
-            gap := close - math.min(l5, last3(ll, -1))
+            gap := close - math.min(setupLow, last3(ll, -1))
+
         else if close < bot and pc >= bot
             sig := -2.0
-            gap := math.max(h5, last3(hh, 1)) - close
+            gap := math.max(setupHigh, last3(hh, 1)) - close
+
     if (m + tfMin) % sigMin == 0
-        e9  := x9
+        e9 := x9
         e21 := x21
-        pc  := close
-        array.push(hh, h5)
-        array.push(ll, l5)
+        pc := close
+
+        array.push(hh, setupHigh)
+        array.push(ll, setupLow)
+
         if array.size(hh) > 60 / sigMin
             array.shift(hh)
             array.shift(ll)
+
     [close, dOpen, oHigh, oLow, side, sig, gap]
 
-[nC, nO, nH, nL, nSide, nSig, nGap] = request.security("NSE:NIFTY", timeframe.period, f_ctx(), lookahead = barmerge.lookahead_off)
-[sC, sO, sH, sL, sSide, sSig, sGap] = request.security("BSE:SENSEX", timeframe.period, f_ctx(), lookahead = barmerge.lookahead_off)
+[nC, nO, nH, nL, nSide, nSig, nGap] =
+     request.security("NSE:NIFTY", timeframe.period, f_ctx(), lookahead = barmerge.lookahead_off)
+
+[sC, sO, sH, sL, sSide, sSig, sGap] =
+     request.security("BSE:SENSEX", timeframe.period, f_ctx(), lookahead = barmerge.lookahead_off)
+
 float nAdr = request.security("NSE:NIFTY", "1D", ta.sma(high - low, 14)[1], lookahead = barmerge.lookahead_on)
 float sAdr = request.security("BSE:SENSEX", "1D", ta.sma(high - low, 14)[1], lookahead = barmerge.lookahead_on)
-// the candle that had already closed when the call came
+
+// Previous chart candle values. A call is only accepted when its timestamp
+// exactly matches a chart-bar opening time.
 float nC1 = nC[1]
 float nO1 = nO[1]
 float nH1 = nH[1]
 float nL1 = nL[1]
+
 float sC1 = sC[1]
 float sO1 = sO[1]
 float sH1 = sH[1]
 float sL1 = sL[1]
-bool end5 = endMin % 5 == 0 or tfMin == 3
 
-// ---------- calls ----------
+// ============================================================================
+// CALL DATA STRUCTURE
+// ============================================================================
+
 type Call
-    int    t            // time of the call
-    int    ix           // +1 CE, -1 PE
-    bool   sen          // SENSEX call
-    string sym          // option symbol
-    string nm           // short name
-    float  e
-    float  sl0
-    float  t1
-    float  t2
-    float  t3
-    float  my           // your own fill, na if not given
-    int    st = 0       // 0 not started, 1 waiting, 2 in trade, 3 closed, 4 dropped
-    int    checks = 0
-    bool   c1 = false
-    bool   c2 = false
-    bool   c3 = false
-    bool   early = false
-    bool   good = false
-    bool   told = false
-    bool   seen = false // the option has traded since the call
-    float  need = na    // smallest SL the check accepts, on the option
-    float  px = na      // last option price
-    float  o5 = na      // open of the current 5-minute option candle
-    float  fill = na
-    float  sl = na
-    bool   h1 = false
-    bool   h2 = false
-    float  r = na       // result in SL distances
-    float  rs = na      // result in rupees after costs
-    float  rsQ = na     // rupees if you had left at the first red 5-minute option candle in profit
+    int t
+    int ix
+    bool sen
+    string sym
+    string nm
+    float e
+    float sl0
+    float t1
+    float t2
+    float t3
+    float my
+    int st = 0
+    int checks = 0
+    bool c1 = false
+    bool c2 = false
+    bool c3 = false
+    bool early = false
+    bool good = false
+    bool told = false
+    bool seen = false
+    float need = na
+    float px = na
+    float o5 = na
+    float fill = na
+    float sl = na
+    bool h1 = false
+    bool h2 = false
+    float r = na
+    float rs = na
+    float rsQ = na
     string how = ""
-    int    sg = 1       // -1 only for a falling setup on the index chart (prices are then kept with a minus sign)
-    bool   ex = false   // the script's own setup
-    int    ag = 0       // his call: +1 script agrees, -1 script had the opposite side
-    bool   draw = false // price lines on this chart
-    line   lE = na
-    line   lS = na
-    line   l1 = na
-    line   l2 = na
-    line   l3 = na
+    int sg = 1
+    bool ex = false
+    int ag = 0
+    bool draw = false
+    line lE = na
+    line lS = na
+    line l1 = na
+    line l2 = na
+    line l3 = na
 
-var array<Call> calls  = array.new<Call>() // his calls
-var array<Call> sets   = array.new<Call>() // the script's own setups
-var int         doneN  = 0                 // own setups at the front of the list that are finished
-var string      badTxt = ""
+var array<Call> calls = array.new<Call>()
+var array<Call> sets = array.new<Call>()
+var int doneN = 0
+var string badTxt = ""
 
-f_num(string s) => str.tonumber(str.replace_all(s, ",", ""))
+// ============================================================================
+// PARSER HELPERS
+// ============================================================================
 
-f_part(array<string> a, int i) => i < array.size(a) ? array.get(a, i) : ""
+f_num(string s) =>
+    str.tonumber(str.replace_all(s, ",", ""))
 
-// DD/MM and HH:MM to a time. A date more than a day ahead of "limit" belongs to last year
+f_part(array<string> a, int i) =>
+    i < array.size(a) ? array.get(a, i) : ""
+
+// DD/MM and HH:MM to timestamp.
+// Dates more than a day ahead of the limit are assumed to belong to last year.
 f_when(string dms, string hms, int limit) =>
     array<string> dm = str.split(dms, "/")
     array<string> hm = str.split(hms, ":")
+
     int dd = int(f_num(f_part(dm, 0)))
     int mo = int(f_num(f_part(dm, 1)))
     int hh = int(f_num(f_part(hm, 0)))
     int mi = int(f_num(f_part(hm, 1)))
+
     int out = na
+
     if not na(dd) and not na(mo) and not na(hh) and not na(mi)
-        if mo >= 1 and mo <= 12 and dd >= 1 and dd <= 31
+        if mo >= 1 and mo <= 12 and dd >= 1 and dd <= 31 and hh >= 0 and hh <= 23 and mi >= 0 and mi <= 59
             int yr = year(timenow, TZ)
             out := timestamp(TZ, yr, mo, dd, hh, mi)
+
             if out > limit
                 out := timestamp(TZ, yr - 1, mo, dd, hh, mi)
+
     out
+
+// ============================================================================
+// PARSE CALLS
+// ============================================================================
 
 if barstate.isfirst
     array<string> rows = str.split(str.replace_all(callTxt, "\r", ""), "\n")
+
     for [i, row] in rows
         string line1 = str.upper(str.trim(row))
+
         if str.length(line1) > 0
             array<string> p = array.new<string>()
-            float  mine = na
-            string xpd  = ""
-            for w in str.split(line1, " ")
+            float mine = na
+            string xpd = ""
+
+            // Ignore repeated spaces safely.
+            array<string> words = str.split(line1, " ")
+
+            for w0 in words
+                string w = str.trim(w0)
+
                 if str.startswith(w, "@")
                     mine := f_num(str.replace_all(w, "@", ""))
+
                 else if str.startswith(w, "X") and str.contains(w, "/")
                     xpd := str.replace_all(w, "X", "")
-                else if str.length(w) > 0 and not (w == "SL" or w == "T1" or w == "T2" or w == "T3" or w == "BUY" or w == "AT" or w == "ABOVE" or w == "ENTRY" or w == "-")
+
+                else if str.length(w) > 0 and
+                     not (w == "SL" or w == "T1" or w == "T2" or w == "T3" or
+                     w == "BUY" or w == "AT" or w == "ABOVE" or w == "ENTRY" or w == "-")
                     array.push(p, w)
-            int    tc = f_when(f_part(p, 0), f_part(p, 1), timenow + 86400000)
+
+            int tc = f_when(f_part(p, 0), f_part(p, 1), timenow + 86400000)
+
             string nx = f_part(p, 2)
-            float  k  = f_num(f_part(p, 3))
+            float k = f_num(f_part(p, 3))
             string sd = f_part(p, 4)
-            float  en = f_num(f_part(p, 5))
-            float  sl = f_num(f_part(p, 6))
-            int    ix = sd == "CE" ? 1 : sd == "PE" ? -1 : 0
-            bool   isN = nx == "NIFTY"
-            bool   isS = nx == "SENSEX"
-            bool   ok = not na(tc) and (isN or isS) and not na(k) and ix != 0 and not na(en) and not na(sl)
+            float en = f_num(f_part(p, 5))
+            float sl = f_num(f_part(p, 6))
+
+            int ix = sd == "CE" ? 1 : sd == "PE" ? -1 : 0
+
+            bool isN = nx == "NIFTY"
+            bool isS = nx == "SENSEX"
+
+            bool ok = not na(tc) and (isN or isS) and not na(k) and ix != 0 and not na(en) and not na(sl)
+
             if ok
                 ok := en > sl and sl > 0
+
             int xt = na
+
             if ok
                 if xpd != ""
                     xt := f_when(xpd, "15:30", timenow + 31536000000)
+
                     if not na(xt) and xt < tc
                         xt := timestamp(TZ, year(xt, TZ) + 1, month(xt, TZ), dayofmonth(xt, TZ), 15, 30)
+
                 else
                     int want = isN ? dayofweek.tuesday : dayofweek.thursday
                     xt := tc + ((want - dayofweek(tc, TZ) + 7) % 7) * 86400000
+
                 ok := not na(xt)
+
             if ok
                 float d0 = en - sl
+
                 float a1 = f_num(f_part(p, 7))
                 float a2 = f_num(f_part(p, 8))
                 float a3 = f_num(f_part(p, 9))
+
                 a1 := na(a1) ? en + d0 : a1
                 a2 := na(a2) ? a1 + d0 : a2
                 a3 := na(a3) ? a2 + d0 : a3
+
                 string stk = str.tostring(k, "#")
                 string sym = (isN ? preN : preS) + str.format_time(xt, "yyMMdd", TZ) + (ix > 0 ? "C" : "P") + stk
+
                 if a1 > en and a2 > a1 and a3 > a2
                     array.push(calls, Call.new(tc, ix, isS, sym, nx + " " + stk + " " + sd, en, sl, a1, a2, a3, mine))
+
                     if array.size(calls) > MAXC
                         array.shift(calls)
+
                 else
-                    badTxt := badTxt + " " + str.tostring(i + 1)
+                    badTxt += " " + str.tostring(i + 1)
+
             else
-                badTxt := badTxt + " " + str.tostring(i + 1)
+                badTxt += " " + str.tostring(i + 1)
 
-f_px(float x) => str.tostring(math.abs(x), "0.00")
+// ============================================================================
+// DISPLAY HELPERS
+// ============================================================================
 
-f_line(int b, float y, color c, int w, string st) => line.new(b, math.abs(y), b + 1, math.abs(y), color = c, width = w, style = st)
+f_px(float x) =>
+    str.tostring(math.abs(x), "0.00")
+
+f_line(int b, float y, color c, int w, string st) =>
+    line.new(b, math.abs(y), b + 1, math.abs(y), color = c, width = w, style = st)
 
 f_tag(int b, float y, string s, color c, bool own) =>
-    label.new(b, math.abs(y), s + " " + (own ? str.tostring(math.abs(y), isOpt ? "0.0" : "0") : f_px(y)), style = label.style_label_right, color = color.new(color.white, 100), textcolor = c, size = own ? size.tiny : size.small)
+    label.new(
+         b,
+         math.abs(y),
+         s + " " + (own ? str.tostring(math.abs(y), isOpt ? "0.0" : "0") : f_px(y)),
+         style = label.style_label_right,
+         color = color.new(color.white, 100),
+         textcolor = c,
+         size = own ? size.tiny : size.small)
     true
 
-f_goal(Call c) => goalIn == "T3" ? c.t3 : goalIn == "T2" ? c.t2 : c.t1
+f_goal(Call c) =>
+    goalIn == "T3" ? c.t3 : goalIn == "T2" ? c.t2 : c.t1
 
-f_say(bool last, Call c, string s) =>
-    if last and not c.ex
-        alert(c.nm + ": " + s, alert.freq_once_per_bar)
+// Alerts are no longer restricted to the latest call.
+// The function is called only when a call changes state or reaches an event.
+f_say(Call c, string s) =>
+    if not c.ex
+        alert(c.nm + ": " + s, alert.freq_all)
     true
 
-// ---------- the script's own setups: 9:45 to 14:30, at least 15 minutes apart ----------
+// ============================================================================
+// THE SCRIPT'S OWN SETUPS
+// ============================================================================
+
 type Track
-    int n = 0        // setups today
-    int t = 0        // time of the last one
-    int up = 0       // time of the last GOOD setup for CE
-    int dn = 0       // time of the last GOOD setup for PE
+    int n = 0
+    int t = 0
+    int up = 0
+    int dn = 0
 
 var Track trN = Track.new()
 var Track trS = Track.new()
 
-// returns direction (0 = none), SL distance in index points, 3/3 or not, and the direction of a GOOD setup that is still forming
 f_own(Track k, float sig, float gap, float adr, float c, float o, float hi, float lo) =>
-    int   d    = 0
-    float dst  = na
-    bool  good = false
-    int   rd   = 0
-    int   left = (sigMin - endMin % sigMin) % sigMin // minutes until the setup candle closes
+    int d = 0
+    float dst = na
+    bool good = false
+    int rd = 0
+
+    int left = (sigMin - endMin % sigMin) % sigMin
+
     if newDay
         k.n := 0
-    if barstate.isconfirmed and sigOk and sig != 0 and not na(gap) and not na(adr) and endMin + left >= 585 and endMin + left <= 870 and k.n < maxDay and time_close + left * 60000 - k.t >= 900000
-        int  x   = sig > 0 ? 1 : -1
+
+    if barstate.isconfirmed and sigOk and sig != 0 and not na(gap) and not na(adr) and
+         endMin + left >= 585 and endMin + left <= 870 and
+         k.n < maxDay and time_close + left * 60000 - k.t >= 900000
+
+        int x = sig > 0 ? 1 : -1
         bool brk = math.abs(sig) > 1.5
-        dst  := brk ? math.min(math.max(gap, 0.08 * adr), 0.35 * adr) : math.max(gap + 0.02 * adr, 0.08 * adr)
-        good := dst >= minSl * adr and x * (c - o) >= minMove * adr and (x > 0 ? c > hi : c < lo)
+
+        dst := brk ? math.min(math.max(gap, 0.08 * adr), 0.35 * adr) :
+             math.max(gap + 0.02 * adr, 0.08 * adr)
+
+        good := dst >= minSl * adr and
+             x * (c - o) >= minMove * adr and
+             (x > 0 ? c > hi : c < lo)
+
         if left > 0
             rd := dst <= 0.35 * adr and good ? x : 0
+
         else if dst <= 0.35 * adr and (good or exWeak)
-            d   := x
+            d := x
             k.n += 1
             k.t := time_close
+
             if good and x > 0
                 k.up := time_close
+
             if good and x < 0
                 k.dn := time_close
+
     [d, dst, good, rd]
 
 [ownN, dstN, goodN, rdN] = f_own(trN, nSig, nGap, nAdr, nC, nO, nH, nL)
 [ownS, dstS, goodS, rdS] = f_own(trS, sSig, sGap, sAdr, sC, sO, sH, sL)
 
-int nHis  = array.size(calls)
-int nOwn  = array.size(sets)
-while doneN < nOwn and (doneN < nOwn ? array.get(sets, doneN).st >= 3 : false)
+// ============================================================================
+// PROCESS CALLS AND OWN SETUPS
+// ============================================================================
+
+int nHis = array.size(calls)
+int nOwn = array.size(sets)
+
+while doneN < nOwn and array.get(sets, doneN).st >= 3
     doneN += 1
+
 int nLoop = nHis + nOwn - doneN
+
 if nLoop > 0 and tfOk
     for i = 0 to nLoop - 1
         bool own = i >= nHis
+
         Call c = na
+
         if own
             c := array.get(sets, doneN + i - nHis)
         else
             c := array.get(calls, i)
-        bool last = i == nHis - 1
+
         bool here = c.ex or not isOpt or str.endswith(c.sym, ":" + syminfo.ticker)
-        // the option's own candle for this minute. The script's own setups use the chart's candles
+
+        // Option/index chart candle data.
         float oo = c.sg > 0 ? open : -open
         float oh = c.sg > 0 ? high : -low
         float ol = c.sg > 0 ? low : -high
         float oc = c.sg > 0 ? close : -close
-        int   ot = time
+        int ot = time
+
         if not own
-            [qo, qh, ql, qc, qt] = request.security(c.sym, timeframe.period, [open, high, low, close, time], ignore_invalid_symbol = true)
+            [qo, qh, ql, qc, qt] =
+                 request.security(
+                     c.sym,
+                     timeframe.period,
+                     [open, high, low, close, time],
+                     ignore_invalid_symbol = true,
+                     lookahead = barmerge.lookahead_off)
+
             oo := qo
             oh := qh
             ol := ql
             oc := qc
             ot := qt
-        // does the script see the same side around the time of his call?
+
+        // Agreement with the script's own setup around the call time.
         if not own and time_close >= c.t and time <= c.t + agreeMin * 60000
             Track k = c.sen ? trS : trN
+
             int same = c.ix > 0 ? k.up : k.dn
             int oppo = c.ix > 0 ? k.dn : k.up
-            c.ag := same >= c.t - agreeMin * 60000 ? 1 : oppo >= c.t - agreeMin * 60000 ? -1 : 0
+
+            c.ag := same >= c.t - agreeMin * 60000 ? 1 :
+                 oppo >= c.t - agreeMin * 60000 ? -1 : 0
+
         if c.st < 3
-            bool  fresh = not na(ot) and ot == time
-            float D     = c.e - c.sl0
-            float pc    = c.px
-            float mul   = c.ex and not isOpt ? DELTA : 1.0 // index points to option points, for own setups on the index chart
-            float qty   = lots * (c.sen ? lotS : lotN) * mul
+            bool fresh = not na(ot) and ot == time
+
+            float D = c.e - c.sl0
+            float pc = c.px
+
+            float mul = c.ex and not isOpt ? DELTA : 1.0
+            float qty = lots * (c.sen ? lotS : lotN) * mul
+
             float side15 = c.sen ? sSide : nSide
+
             if fresh
                 c.px := oc
-                if newDay or startMin % 5 < tfMin or na(c.o5)
-                    c.o5 := oo
-            if not fresh and startMin % 5 < tfMin
-                c.o5 := na
-            // first candle after the call: the checks use only index candles that were already closed
+                // This is deliberately the current chart candle's open.
+                // It is not labelled as a 5-minute candle on 1m/3m charts.
+                c.o5 := oo
+
+            // ----------------------------------------------------------------
+            // INITIAL CALL VALIDATION
+            // ----------------------------------------------------------------
+
             if c.st == 0 and time >= c.t
-                if na(time[1]) or time - c.t > 1800000
-                    c.st  := 4
-                    c.how := "No candles here at that time"
+                int callHour = hour(c.t, TZ)
+                int callMinute = minute(c.t, TZ)
+                int callMinuteOfDay = callHour * 60 + callMinute
+
+                bool aligned = callMinuteOfDay % tfMin == 0
+                bool exactBar = time == c.t
+
+                if not aligned
+                    c.st := 4
+                    c.how := "Call time is not aligned to chart timeframe"
+
+                else if not exactBar
+                    c.st := 4
+                    c.how := "No exact chart candle at call time"
+
+                else if na(time[1])
+                    c.st := 4
+                    c.how := "Previous completed candle unavailable"
+
                 else
                     float ixE = c.sen ? sC1 : nC1
                     float ixO = c.sen ? sO1 : nO1
+                    float ixH = c.sen ? sH1 : nH1
+                    float ixL = c.sen ? sL1 : nL1
                     float adr = c.sen ? sAdr : nAdr
-                    c.c1     := c.ix > 0 ? ixE > (c.sen ? sH1 : nH1) : ixE < (c.sen ? sL1 : nL1)
-                    c.c2     := D * mul / DELTA >= minSl * adr
-                    c.need   := minSl * adr * DELTA / mul
-                    c.c3     := c.ix * (ixE - ixO) >= minMove * adr
-                    c.early  := startMin < 585
-                    c.checks := (c.c1 ? 1 : 0) + (c.c2 ? 1 : 0) + (c.c3 ? 1 : 0)
-                    c.good   := c.checks == 3 and not c.early
-                    c.told   := true
-                    c.st     := 1
-                    bool up = isOpt or c.ix > 0
-                    if here
-                        label.new(bar_index, up ? low : high, (c.ex ? "" : "HIS CALL ") + (isOpt ? "BUY " : c.ix > 0 ? "BUY CE " : "BUY PE ") + (c.good ? "GOOD " : "WEAK ") + str.tostring(c.checks) + "/3", style = up ? label.style_label_up : label.style_label_down, color = c.good ? color.teal : color.gray, textcolor = color.white, size = c.ex ? size.tiny : size.small)
-                    c.draw := c.ex or (isOpt and here)
-                    if c.draw
-                        int wd = c.good ? 2 : 1
-                        c.lE := f_line(bar_index, c.e, color.blue, wd, line.style_solid)
-                        c.lS := f_line(bar_index, c.sl0, color.red, wd, line.style_solid)
-                        c.l1 := f_line(bar_index, c.t1, color.green, 1, line.style_dashed)
-                        c.l2 := f_line(bar_index, c.t2, color.green, 1, line.style_dashed)
-                        c.l3 := f_line(bar_index, c.t3, color.green, wd, line.style_solid)
-                        f_tag(bar_index, c.e, "Entry", color.blue, c.ex)
-                        f_tag(bar_index, c.sl0, "SL", color.red, c.ex)
-                        f_tag(bar_index, c.t1, "T1", color.green, c.ex)
-                        f_tag(bar_index, c.t2, "T2", color.green, c.ex)
-                        f_tag(bar_index, c.t3, "T3", color.green, c.ex)
+
+                    bool prevValid = not na(ixE) and not na(ixO) and
+                         not na(ixH) and not na(ixL) and not na(adr)
+
+                    if not prevValid
+                        c.st := 4
+                        c.how := "Previous index candle or ADR unavailable"
+
+                    else
+                        // Check 1: previous completed index candle's close
+                        // is outside the opening range.
+                        c.c1 := c.ix > 0 ? ixE > ixH : ixE < ixL
+
+                        // Check 2: stop distance is large enough compared
+                        // with the index ADR.
+                        c.c2 := D * mul / DELTA >= minSl * adr
+                        c.need := minSl * adr * DELTA / mul
+
+                        // Check 3: the day has already moved in call direction.
+                        c.c3 := c.ix * (ixE - ixO) >= minMove * adr
+
+                        c.early := callMinuteOfDay < 585
+                        c.checks := (c.c1 ? 1 : 0) + (c.c2 ? 1 : 0) + (c.c3 ? 1 : 0)
+                        c.good := c.checks == 3 and not c.early
+
+                        c.told := true
+                        c.st := 1
+
+                        bool up = isOpt or c.ix > 0
+
+                        if here
+                            label.new(
+                                 bar_index,
+                                 up ? low : high,
+                                 (c.ex ? "" : "HIS CALL ") +
+                                 (isOpt ? "BUY " : c.ix > 0 ? "BUY CE " : "BUY PE ") +
+                                 (c.good ? "GOOD " : "WEAK ") +
+                                 str.tostring(c.checks) + "/3",
+                                 style = up ? label.style_label_up : label.style_label_down,
+                                 color = c.good ? color.teal : color.gray,
+                                 textcolor = color.white,
+                                 size = c.ex ? size.tiny : size.small)
+
+                        c.draw := c.ex or (isOpt and here)
+
+                        if c.draw
+                            int wd = c.good ? 2 : 1
+
+                            c.lE := f_line(bar_index, c.e, color.blue, wd, line.style_solid)
+                            c.lS := f_line(bar_index, c.sl0, color.red, wd, line.style_solid)
+                            c.l1 := f_line(bar_index, c.t1, color.green, 1, line.style_dashed)
+                            c.l2 := f_line(bar_index, c.t2, color.green, 1, line.style_dashed)
+                            c.l3 := f_line(bar_index, c.t3, color.green, wd, line.style_solid)
+
+                            f_tag(bar_index, c.e, "Entry", color.blue, c.ex)
+                            f_tag(bar_index, c.sl0, "SL", color.red, c.ex)
+                            f_tag(bar_index, c.t1, "T1", color.green, c.ex)
+                            f_tag(bar_index, c.t2, "T2", color.green, c.ex)
+                            f_tag(bar_index, c.t3, "T3", color.green, c.ex)
+
+            // ----------------------------------------------------------------
+            // WAITING FOR ENTRY
+            // ----------------------------------------------------------------
+
             bool justIn = false
+
             if c.st == 1
                 if newDay or endMin >= 915 or time - c.t >= waitMin * 60000
-                    c.st  := 4
+                    c.st := 4
                     c.how := c.seen ? "Not filled" : "No option price. Check strike and expiry"
+
                 else if fresh
                     float want = na(c.my) ? c.e : c.my
-                    float x    = (oo - c.e) / D
-                    if not c.seen and math.abs(oo / c.e - 1) > 0.5
-                        c.st  := 4
-                        c.how := "Price does not match this strike or expiry"
-                    else if na(c.my) and not c.seen and x >= 0 and x <= lateMax
-                        c.fill := oo
-                        justIn := true
-                    else if ol <= want and oh >= want
-                        c.fill := want
-                        justIn := true
-                    else if na(c.my) and c.seen and (oo - want) * (pc - want) < 0
-                        c.fill := oo
-                        justIn := true
-                    else if ol <= c.sl0
-                        c.st  := 4
+
+                    bool entryTouched = ol <= want and oh >= want
+                    bool slTouched = ol <= c.sl0
+                    bool t1Touched = oh >= c.t1
+
+                    // Conservative sequencing:
+                    // if entry and SL/target are in the same candle, we cannot
+                    // know which was reached first. Reject rather than assume
+                    // a favourable fill.
+                    if entryTouched and (slTouched or t1Touched)
+                        c.st := 4
+                        c.how := "Ambiguous entry candle: entry and SL/target touched"
+
+                    // SL or T1 before entry means the original call is no
+                    // longer valid for a fresh entry.
+                    else if slTouched
+                        c.st := 4
                         c.how := "SL broken before entry"
-                    else if oh >= c.t1
-                        c.st  := 4
+
+                    else if t1Touched
+                        c.st := 4
                         c.how := "T1 hit before entry"
-                    c.seen := true
-                if justIn
-                    c.st := 2
-                    c.sl := c.sl0
-                    f_say(last, c, "IN at " + f_px(c.fill) + ". SL " + f_px(c.sl) + ". HOLD for " + goalIn + " " + f_px(f_goal(c)))
+
+                    else
+                        float candidate = na
+                        float x = (oo - c.e) / D
+
+                        if not c.seen and math.abs(oo / c.e - 1) > 0.5
+                            c.st := 4
+                            c.how := "Price does not match this strike or expiry"
+
+                        else
+                            if na(c.my) and not c.seen and x >= 0 and x <= lateMax
+                                candidate := oo
+
+                            else if entryTouched
+                                candidate := want
+
+                            else if na(c.my) and c.seen and not na(pc) and
+                                 (oo - want) * (pc - want) < 0
+                                candidate := oo
+
+                            if not na(candidate)
+                                // Enforce the maximum loss before accepting
+                                // the entry. Include estimated fees/slippage.
+                                float candidateRisk = (candidate - c.sl0) * qty + costRs
+
+                                if candidateRisk > maxLoss
+                                    c.st := 4
+                                    c.how := "Blocked: risk exceeds max-loss limit"
+                                else
+                                    c.fill := candidate
+                                    justIn := true
+
+                            c.seen := true
+
+                    if justIn
+                        c.st := 2
+                        c.sl := c.sl0
+
+                        f_say(
+                             c,
+                             "IN at " + f_px(c.fill) +
+                             ". SL " + f_px(c.sl) +
+                             ". HOLD for " + goalIn + " " + f_px(f_goal(c)))
+
+            // ----------------------------------------------------------------
+            // OPEN TRADE MANAGEMENT
+            // ----------------------------------------------------------------
+
             if c.st == 2
-                float out  = na
+                float out = na
                 float goal = f_goal(c)
+
                 if justIn
-                    // on the entry candle only a clear SL counts
+                    // Entry candle: only an unambiguous stop can close it.
                     if oc <= c.sl or (oo >= c.fill and ol <= c.sl)
-                        out   := c.sl
-                        c.how := "SL"
+                        out := c.sl
+                        c.how := "SL on entry candle"
+
                 else if newDay
-                    out   := pc
+                    out := pc
                     c.how := "Day ended"
+
                 else if fresh and ol <= c.sl
-                    out   := math.min(c.sl, oo)
+                    out := math.min(c.sl, oo)
                     c.how := c.h1 ? "At entry after T1" : "SL"
+
                 else
                     if fresh and not c.h1 and oh >= c.t1
                         c.h1 := true
+
                         if c.draw
-                            label.new(bar_index, math.abs(c.t1), c.ex ? "T1" : "T1 done, SL to entry", style = c.sg > 0 ? label.style_label_down : label.style_label_up, color = color.new(color.green, 30), textcolor = color.white, size = size.tiny)
+                            label.new(
+                                 bar_index,
+                                 math.abs(c.t1),
+                                 c.ex ? "T1" : "T1 done, SL to entry",
+                                 style = c.sg > 0 ? label.style_label_down : label.style_label_up,
+                                 color = color.new(color.green, 30),
+                                 textcolor = color.white,
+                                 size = size.tiny)
+
                         c.sl := c.fill
+
                         if goalIn != "T1"
-                            f_say(last, c, "T1 done. Move SL to entry " + f_px(c.fill) + " and HOLD for " + goalIn)
+                            f_say(
+                                 c,
+                                 "T1 done. Move SL to entry " + f_px(c.fill) +
+                                 " and HOLD for " + goalIn)
+
                     if fresh and not c.h2 and oh >= c.t2
                         c.h2 := true
+
                         if c.draw
-                            label.new(bar_index, math.abs(c.t2), "T2", style = c.sg > 0 ? label.style_label_down : label.style_label_up, color = color.new(color.green, 30), textcolor = color.white, size = size.tiny)
+                            label.new(
+                                 bar_index,
+                                 math.abs(c.t2),
+                                 "T2",
+                                 style = c.sg > 0 ? label.style_label_down : label.style_label_up,
+                                 color = color.new(color.green, 30),
+                                 textcolor = color.white,
+                                 size = size.tiny)
+
                         if goalIn == "T3"
-                            f_say(last, c, "T2 done. HOLD for T3 " + f_px(c.t3))
+                            f_say(c, "T2 done. HOLD for T3 " + f_px(c.t3))
+
                     if fresh and oh >= goal
-                        out   := goal
+                        out := goal
                         c.how := goalIn + " hit"
+
                     else if barstate.isconfirmed and useRev and c.h1 and side15 == -c.ix
-                        out   := c.px
+                        out := c.px
                         c.how := "15m reversal"
+
                     else if barstate.isconfirmed and endMin >= 915
-                        out   := c.px
+                        out := c.px
                         c.how := "15:15 close"
-                    // what an early exit would have given
-                    if na(c.rsQ) and fresh and barstate.isconfirmed and end5 and na(out) and oc < c.o5 and oc > c.fill
+
+                    // Early-exit comparison is based on the current chart
+                    // candle, not falsely described as a 5-minute candle.
+                    if na(c.rsQ) and fresh and barstate.isconfirmed and
+                         na(out) and oc < c.o5 and oc > c.fill
                         c.rsQ := (oc - c.fill) * qty - costRs
+
                 if not na(out)
-                    c.st  := 3
-                    c.r   := (out - c.fill) / D
-                    c.rs  := (out - c.fill) * qty - costRs
+                    c.st := 3
+                    c.r := (out - c.fill) / D
+                    c.rs := (out - c.fill) * qty - costRs
                     c.rsQ := na(c.rsQ) ? c.rs : c.rsQ
+
                     if here
-                        label.new(bar_index, c.draw ? math.abs(out) : close, (c.draw ? "" : c.nm + " ") + "EXIT " + c.how + ", Rs " + str.tostring(c.rs, "#,##0"), style = label.style_label_left, color = c.rs > 0 ? color.green : color.red, textcolor = color.white, size = size.small)
-                    f_say(last, c, "EXIT, " + c.how + " at " + f_px(out))
-            // lines of own setups stop after 30 minutes, so that several setups in a day stay readable
+                        label.new(
+                             bar_index,
+                             c.draw ? math.abs(out) : close,
+                             (c.draw ? "" : c.nm + " ") +
+                             "EXIT " + c.how + ", Rs " + str.tostring(c.rs, "#,##0"),
+                             style = label.style_label_left,
+                             color = c.rs > 0 ? color.green : color.red,
+                             textcolor = color.white,
+                             size = size.small)
+
+                    f_say(c, "EXIT, " + c.how + " at " + f_px(out))
+
+            // ----------------------------------------------------------------
+            // EXTEND LEVEL LINES
+            // ----------------------------------------------------------------
+
             if c.draw and (not c.ex or time - c.t < 1800000)
                 line.set_x2(c.lE, bar_index)
-                if not c.h1 // after T1 the SL is the entry line
+
+                if not c.h1
                     line.set_x2(c.lS, bar_index)
+
                 line.set_x2(c.l1, bar_index)
                 line.set_x2(c.l2, bar_index)
                 line.set_x2(c.l3, bar_index)
-            if c.draw
-                if c.st == 4
-                    label.new(bar_index, math.abs(c.e), "NO TRADE: " + c.how, style = label.style_label_left, color = color.gray, textcolor = color.white, size = size.tiny)
 
-// ---------- panel ----------
+            if c.draw and c.st == 4
+                label.new(
+                     bar_index,
+                     math.abs(c.e),
+                     "NO TRADE: " + c.how,
+                     style = label.style_label_left,
+                     color = color.gray,
+                     textcolor = color.white,
+                     size = size.tiny)
+
+// ============================================================================
+// PANEL HELPERS
+// ============================================================================
+
 int nCalls = array.size(calls)
 bool demo = nCalls == 0
-f_pos(string p) => p == "Top right" ? position.top_right : p == "Top left" ? position.top_left : p == "Bottom right" ? position.bottom_right : position.bottom_left
 
-var table tb = table.new(f_pos(posA), 2, 16, bgcolor = color.new(color.black, 5), border_width = 1, border_color = color.new(color.gray, 60))
-var table ls = table.new(f_pos(posB), 9, 10, bgcolor = color.new(color.black, 5), border_width = 1, border_color = color.new(color.gray, 60))
+f_pos(string p) =>
+    p == "Top right" ? position.top_right :
+     p == "Top left" ? position.top_left :
+     p == "Bottom right" ? position.bottom_right :
+     position.bottom_left
+
+var table tb = table.new(
+     f_pos(posA),
+     2,
+     16,
+     bgcolor = color.new(color.black, 5),
+     border_width = 1,
+     border_color = color.new(color.gray, 60))
+
+var table ls = table.new(
+     f_pos(posB),
+     9,
+     10,
+     bgcolor = color.new(color.black, 5),
+     border_width = 1,
+     border_color = color.new(color.gray, 60))
 
 f_row(int r, string a, string b, color c) =>
     table.cell(tb, 0, r, a, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
@@ -522,109 +876,281 @@ f_item(int c, int r, string s, color tc) =>
     table.cell(ls, c, r, s, text_color = tc, text_size = size.small, text_halign = text.align_left)
     true
 
-f_rs(float v) => (v >= 0 ? "+" : "") + str.tostring(v, "#,##0")
+f_rs(float v) =>
+    (v >= 0 ? "+" : "") + str.tostring(v, "#,##0")
 
-// add a new own setup. On an option chart only setups for that option's side can be drawn
-int   ownD = isSen ? ownS : ownN
+// ============================================================================
+// ADD A NEW OWN SETUP
+// ============================================================================
+
+int ownD = isSen ? ownS : ownN
 float ownG = isSen ? dstS : dstN
-var float open5 = na // open of the current 5-minute candle
-if newDay or startMin % 5 < tfMin
-    open5 := open
-if showEx and sigOk and (isSen or isNif) and ownD != 0 and time > timenow - exDays * 86400000 and (not isOpt or ownD == optIx)
-    int   sg = isOpt ? 1 : ownD
+
+var float openChart = na
+
+if newDay or na(openChart)
+    openChart := open
+
+if showEx and sigOk and (isSen or isNif) and ownD != 0 and
+     time > timenow - exDays * 86400000 and
+     (not isOpt or ownD == optIx)
+
+    int sg = isOpt ? 1 : ownD
     float en = sg * close
     float d0 = isOpt ? ownG * DELTA : ownG
+
     if not isOpt or en > d0
-        Call z = Call.new(time_close, ownD, isSen, syminfo.ticker, math.abs(isSen ? sSig : nSig) > 1.5 ? "BREAKOUT" : "PULLBACK", en, en - d0, en + d0, en + 2 * d0, en + 3 * d0, na)
+        Call z = Call.new(
+             time_close,
+             ownD,
+             isSen,
+             syminfo.ticker,
+             math.abs(isSen ? sSig : nSig) > 1.5 ? "BREAKOUT" : "PULLBACK",
+             en,
+             en - d0,
+             en + d0,
+             en + 2 * d0,
+             en + 3 * d0,
+             na)
+
         z.ex := true
         z.sg := sg
-        z.o5 := sg * open5
-        array.push(sets, z)
-        if ownAl
-            alert("Script setup: " + (ownD > 0 ? "CE " : "PE ") + ((isSen ? goodS : goodN) ? "GOOD" : "WEAK") + (isOpt ? ", option at " : ", index at ") + f_px(en) + ", SL " + f_px(en - d0) + ". Wait for his call", alert.freq_once_per_bar)
+        z.o5 := sg * open
 
-// READY: the setup candle is still open but already looks GOOD at a chart candle close. At its close it becomes BUY or is cancelled
-var int   rdyD = 0
-var int   rdyT = 0
+        array.push(sets, z)
+
+        if ownAl
+            alert(
+                 "Script setup: " + (ownD > 0 ? "CE " : "PE ") +
+                 ((isSen ? goodS : goodN) ? "GOOD" : "WEAK") +
+                 (isOpt ? ", option at " : ", index at ") +
+                 f_px(en) + ", SL " + f_px(en - d0) +
+                 ". Wait for his call",
+                 alert.freq_once_per_bar)
+
+// ============================================================================
+// READY SIGNAL
+// ============================================================================
+
+var int rdyD = 0
+var int rdyT = 0
 var label rdyL = na
+
 int rdNow = isSen ? rdS : rdN
-if showEx and showRdy and sigOk and (isSen or isNif) and barstate.isconfirmed and time > timenow - exDays * 86400000
+
+if showEx and showRdy and sigOk and (isSen or isNif) and
+     barstate.isconfirmed and time > timenow - exDays * 86400000
+
     if rdyD != 0 and time_close >= rdyT
         if ownD == rdyD and time_close == rdyT
             label.delete(rdyL)
         else
             label.set_text(rdyL, "READY " + (rdyD > 0 ? "CE" : "PE") + " cancelled")
             label.set_color(rdyL, color.new(color.gray, 60))
+
         rdyD := 0
+
     if rdyD == 0 and rdNow != 0 and (not isOpt or rdNow == optIx)
-        int  wait = sigMin - endMin % sigMin
+        int wait = (sigMin - endMin % sigMin) % sigMin
         bool lowS = isOpt or rdNow > 0
+
         rdyD := rdNow
         rdyT := time_close + wait * 60000
-        rdyL := label.new(bar_index, lowS ? low : high, "READY " + (rdNow > 0 ? "CE" : "PE") + ", wait for " + str.format_time(rdyT, "HH:mm", TZ), style = lowS ? label.style_label_up : label.style_label_down, color = color.orange, textcolor = color.black, size = size.tiny)
+
+        rdyL := label.new(
+             bar_index,
+             lowS ? low : high,
+             "READY " + (rdNow > 0 ? "CE" : "PE") +
+             ", wait for " + str.format_time(rdyT, "HH:mm", TZ),
+             style = lowS ? label.style_label_up : label.style_label_down,
+             color = color.orange,
+             textcolor = color.black,
+             size = size.tiny)
+
         if ownAl
-            alert("READY " + (rdNow > 0 ? "CE" : "PE") + ": prepare only. Decide at " + str.format_time(rdyT, "HH:mm", TZ), alert.freq_once_per_bar)
+            alert(
+                 "READY " + (rdNow > 0 ? "CE" : "PE") +
+                 ": prepare only. Decide at " +
+                 str.format_time(rdyT, "HH:mm", TZ),
+                 alert.freq_once_per_bar)
+
+// ============================================================================
+// DASHBOARD
+// ============================================================================
 
 if barstate.islast
     table.clear(tb, 0, 0, 1, 15)
     table.clear(ls, 0, 0, 8, 9)
-    f_row(0, "EXPERT CHECK", demo ? "Script's own setups. Type his call in settings" : "His calls", color.yellow)
+
+    f_row(
+         0,
+         "EXPERT CHECK V5.1",
+         demo ? "Script's own setups. Type his call in settings" : "His calls",
+         color.yellow)
+
     if rdyD != 0
-        f_row(15, "Script now", "READY " + (rdyD > 0 ? "CE" : "PE") + ", wait for " + str.format_time(rdyT, "HH:mm", TZ), color.orange)
+        f_row(
+             15,
+             "Script now",
+             "READY " + (rdyD > 0 ? "CE" : "PE") +
+             ", wait for " + str.format_time(rdyT, "HH:mm", TZ),
+             color.orange)
+
     if not tfOk
         f_row(1, "Chart", "Use a 1, 3 or 5 minute chart", color.orange)
+
+    else if not sigOk
+        f_row(
+             1,
+             "Setup timeframe",
+             "1m chart: 1/3/5; 3m chart: 3; 5m chart: 5",
+             color.orange)
+
     else if nCalls == 0 and array.size(sets) == 0
-        f_row(1, "Nothing to show yet", not (isSen or isNif) ? "Open a NIFTY or SENSEX chart" : not sigOk ? "Setup candle does not fit. Use a 1 minute chart" : "Settings: 28/12 10:45 NIFTY 25300 PE 185 165", color.orange)
+        f_row(
+             1,
+             "Nothing to show yet",
+             not (isSen or isNif) ? "Open a NIFTY or SENSEX chart" :
+             "Settings: 28/12 10:45 NIFTY 25300 PE 185 165",
+             color.orange)
+
         if badTxt != ""
             f_row(2, "Cannot read line", badTxt, color.red)
+
     else
         array<Call> L = demo ? sets : calls
-        int   nL2  = array.size(L)
-        Call  c    = array.get(L, nL2 - 1)
-        float D    = c.e - c.sl0
+        int nL2 = array.size(L)
+        Call c = array.get(L, nL2 - 1)
+
+        float D = c.e - c.sl0
         float late = (c.px - c.e) / D
         float base = na(c.fill) ? c.e : c.fill
-        float loss = (base - c.sl0) * lots * (c.sen ? lotS : lotN) * (c.ex and not isOpt ? DELTA : 1.0) + costRs
-        f_row(1, c.ex ? "Last own setup" : "His call", (c.ex ? (isOpt ? "BUY at " : c.ix > 0 ? "BUY CE, index " : "BUY PE, index ") : "BUY " + c.nm + " at ") + f_px(c.e) + ", SL " + f_px(c.sl0), color.white)
-        f_row(2, c.ex ? "Chart" : "Option", c.sym + "  " + (na(c.px) ? "no price" : f_px(c.px)), na(c.px) ? color.orange : color.white)
-        f_row(3, "1. Outside opening range", not c.told ? "..." : c.c1 ? "Yes" : "NO", c.c1 ? color.lime : color.orange)
-        f_row(4, "2. SL not too tight", not c.told ? "..." : c.c2 ? "Yes" : "NO, needs about " + str.tostring(c.need, "0.0") + (c.ex and not isOpt ? " index points" : " on the option"), c.c2 ? color.lime : color.orange)
-        f_row(5, "3. Day moving his way", not c.told ? "..." : c.c3 ? "Yes" : "NO", c.c3 ? color.lime : color.orange)
-        f_row(6, "VERDICT", not c.told ? "..." : c.good ? "GOOD, 3 of 3" : c.early ? "WEAK, before 9:45" : "WEAK, " + str.tostring(c.checks) + " of 3: skip", c.good ? color.lime : color.orange)
+
+        float mul = c.ex and not isOpt ? DELTA : 1.0
+        float qty = lots * (c.sen ? lotS : lotN) * mul
+
+        float loss = (base - c.sl0) * qty + costRs
+
+        f_row(
+             1,
+             c.ex ? "Last own setup" : "His call",
+             (c.ex ?
+                 (isOpt ? "BUY at " : c.ix > 0 ? "BUY CE, index " : "BUY PE, index ") :
+                 "BUY " + c.nm + " at ") +
+             f_px(c.e) + ", SL " + f_px(c.sl0),
+             color.white)
+
+        f_row(
+             2,
+             c.ex ? "Chart" : "Option",
+             c.sym + "  " + (na(c.px) ? "no price" : f_px(c.px)),
+             na(c.px) ? color.orange : color.white)
+
+        f_row(
+             3,
+             "1. Outside opening range",
+             not c.told ? "..." : c.c1 ? "Yes" : "NO",
+             c.c1 ? color.lime : color.orange)
+
+        f_row(
+             4,
+             "2. SL not too tight",
+             not c.told ? "..." :
+             c.c2 ? "Yes" :
+             "NO, needs about " + str.tostring(c.need, "0.0") +
+             (c.ex and not isOpt ? " index points" : " on the option"),
+             c.c2 ? color.lime : color.orange)
+
+        f_row(
+             5,
+             "3. Day moving his way",
+             not c.told ? "..." : c.c3 ? "Yes" : "NO",
+             c.c3 ? color.lime : color.orange)
+
+        f_row(
+             6,
+             "VERDICT",
+             not c.told ? "..." :
+             c.good ? "GOOD, 3 of 3" :
+             c.early ? "WEAK, before 9:45" :
+             "WEAK, " + str.tostring(c.checks) + " of 3: skip",
+             c.good ? color.lime : color.orange)
+
         if not c.ex
-            f_row(13, "Script agrees?", not sigOk ? "Use a 1 minute chart" : not c.told ? "..." : c.ag > 0 ? "YES, same side" : c.ag < 0 ? "NO, script had the OPPOSITE side" : "No GOOD setup near this time", c.ag > 0 ? color.lime : c.ag < 0 ? color.red : color.silver)
+            f_row(
+                 13,
+                 "Script agrees?",
+                 not sigOk ? "Setup timeframe incompatible" :
+                 not c.told ? "..." :
+                 c.ag > 0 ? "YES, same side" :
+                 c.ag < 0 ? "NO, script had the OPPOSITE side" :
+                 "No GOOD setup near this time",
+                 c.ag > 0 ? color.lime : c.ag < 0 ? color.red : color.silver)
+
         string act = ""
-        color  col = color.white
+        color col = color.white
+
         if c.st == 0
             act := "Waiting for the call time"
+
         else if c.st == 1
-            act := na(c.px) ? "No option price yet" : late > lateMax ? "TOO LATE. Do not chase, wait for " + f_px(c.e) : late >= 0 ? "Entry OK " + (c.sg > 0 ? "up" : "down") + " to " + f_px(c.e + lateMax * D) : "Not reached yet, wait for " + f_px(c.e)
+            act := na(c.px) ? "No option price yet" :
+                 late > lateMax ? "TOO LATE. Do not chase, wait for " + f_px(c.e) :
+                 late >= 0 ? "Entry OK " + (c.sg > 0 ? "up" : "down") + " to " + f_px(c.e + lateMax * D) :
+                 "Not reached yet, wait for " + f_px(c.e)
+
             col := late > lateMax ? color.orange : color.yellow
+
         else if c.st == 2
-            act := c.h1 ? "HOLD for " + goalIn + ". SL is at your entry" : "HOLD. Exit only at SL or target"
+            act := c.h1 ? "HOLD for " + goalIn + ". SL is at your entry" :
+                 "HOLD. Exit only at SL or target"
             col := color.lime
+
         else if c.st == 3
             act := "CLOSED: " + c.how + ", Rs " + f_rs(c.rs)
             col := c.rs > 0 ? color.lime : color.orange
+
         else
             act := "NO TRADE: " + c.how
             col := color.orange
+
         f_row(7, "DO THIS NOW", act, col)
+
         if c.st == 2
             bool against = c.px < c.o5
-            f_row(8, "SL now / target", f_px(c.sl) + " / " + f_px(f_goal(c)), color.white)
-            f_row(9, "This 5m candle", against ? "Against you. Normal, NOT an exit" : "With you", against ? color.yellow : color.lime)
-        f_row(10, "Loss if SL hits", "Rs " + str.tostring(loss, "#,##0") + (loss > maxLoss ? ", OVER your limit" : ""), loss > maxLoss ? color.red : color.white)
-        int   nG  = 0
-        int   nW  = 0
-        int   wG  = 0
-        int   wW  = 0
-        float hG  = 0.0
-        float hW  = 0.0
-        float qA  = 0.0
+
+            f_row(
+                 8,
+                 "SL now / target",
+                 f_px(c.sl) + " / " + f_px(f_goal(c)),
+                 color.white)
+
+            f_row(
+                 9,
+                 "Current chart candle",
+                 against ? "Against you. Not an exit by itself" : "With you",
+                 against ? color.yellow : color.lime)
+
+        f_row(
+             10,
+             "Loss if SL hits",
+             "Rs " + str.tostring(loss, "#,##0") +
+             (loss > maxLoss ? ", OVER your limit" : ""),
+             loss > maxLoss ? color.red : color.white)
+
+        int nG = 0
+        int nW = 0
+        int wG = 0
+        int wW = 0
+
+        float hG = 0.0
+        float hW = 0.0
+        float qA = 0.0
+
         for k in L
             if k.st == 3
                 qA += k.rsQ
+
                 if k.good
                     nG += 1
                     wG += k.rs > 0 ? 1 : 0
@@ -633,10 +1159,25 @@ if barstate.islast
                     nW += 1
                     wW += k.rs > 0 ? 1 : 0
                     hW += k.rs
-        f_row(11, demo ? "Own setups, Rs" : "His closed calls, Rs", "GOOD " + str.tostring(wG) + "/" + str.tostring(nG) + " won: " + f_rs(hG) + "  |  WEAK " + str.tostring(wW) + "/" + str.tostring(nW) + " won: " + f_rs(hW), color.white)
-        f_row(12, "Held / left early, Rs", f_rs(hG + hW) + " / " + f_rs(qA), hG + hW >= qA ? color.lime : color.orange)
+
+        f_row(
+             11,
+             demo ? "Own setups, Rs" : "His closed calls, Rs",
+             "GOOD " + str.tostring(wG) + "/" + str.tostring(nG) +
+             " won: " + f_rs(hG) +
+             "  |  WEAK " + str.tostring(wW) + "/" + str.tostring(nW) +
+             " won: " + f_rs(hW),
+             color.white)
+
+        f_row(
+             12,
+             "Held / left early, Rs",
+             f_rs(hG + hW) + " / " + f_rs(qA),
+             hG + hW >= qA ? color.lime : color.orange)
+
         if badTxt != ""
             f_row(14, "Cannot read line", badTxt, color.red)
+
         if showList
             f_item(0, 0, "Call", color.yellow)
             f_item(1, 0, "Option", color.yellow)
@@ -646,20 +1187,49 @@ if barstate.islast
             f_item(5, 0, "Result", color.yellow)
             f_item(6, 0, "Held Rs", color.yellow)
             f_item(7, 0, "Left early Rs", color.yellow)
+
             if not demo
                 f_item(8, 0, "Script", color.yellow)
+
             int from0 = math.max(0, nL2 - 9)
+
             for i = from0 to nL2 - 1
-                Call  k = array.get(L, i)
-                int   r = i - from0 + 1
-                color q = k.st == 3 ? (k.rs > 0 ? color.lime : color.orange) : color.silver
+                Call k = array.get(L, i)
+                int r = i - from0 + 1
+
+                color q = k.st == 3 ?
+                     (k.rs > 0 ? color.lime : color.orange) :
+                     color.silver
+
                 f_item(0, r, str.format_time(k.t, "d MMM HH:mm", TZ), q)
                 f_item(1, r, k.ex ? k.nm + (k.ix > 0 ? " CE" : " PE") : k.nm, q)
                 f_item(2, r, f_px(na(k.fill) ? k.e : k.fill), q)
                 f_item(3, r, f_px(k.sl0), q)
-                f_item(4, r, not k.told ? "-" : k.good ? "GOOD" : "WEAK " + str.tostring(k.checks) + "/3", q)
-                f_item(5, r, k.st == 2 ? "Open" : k.st < 2 ? "Waiting" : k.how, q)
+
+                f_item(
+                     4,
+                     r,
+                     not k.told ? "-" :
+                     k.good ? "GOOD" :
+                     "WEAK " + str.tostring(k.checks) + "/3",
+                     q)
+
+                f_item(
+                     5,
+                     r,
+                     k.st == 2 ? "Open" :
+                     k.st < 2 ? "Waiting" :
+                     k.how,
+                     q)
+
                 f_item(6, r, k.st == 3 ? f_rs(k.rs) : "-", q)
                 f_item(7, r, k.st == 3 ? f_rs(k.rsQ) : "-", q)
+
                 if not demo
-                    f_item(8, r, k.ag > 0 ? "Agrees" : k.ag < 0 ? "Opposite" : "-", k.ag > 0 ? color.lime : k.ag < 0 ? color.red : color.silver)
+                    f_item(
+                         8,
+                         r,
+                         k.ag > 0 ? "Agrees" :
+                         k.ag < 0 ? "Opposite" : "-",
+                         k.ag > 0 ? color.lime :
+                         k.ag < 0 ? color.red : color.silver)
